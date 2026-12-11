@@ -1,0 +1,84 @@
+export async function ensureSchemaReady(db: D1Database): Promise<void> {
+  const tableCheck = await db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'app_settings'")
+    .first<{ name: string }>();
+
+  if (tableCheck?.name === "app_settings") {
+    return;
+  }
+
+  await db.batch([
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )
+    `),
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        username TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )
+    `),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at)`),
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS firms (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL UNIQUE,
+        slug TEXT NOT NULL UNIQUE,
+        color TEXT NOT NULL DEFAULT '#8b5cf6',
+        rules_notes TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )
+    `),
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS accounts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        firm_id INTEGER NOT NULL REFERENCES firms(id) ON DELETE RESTRICT,
+        name TEXT NOT NULL,
+        account_size REAL NOT NULL DEFAULT 0,
+        external_id TEXT NOT NULL DEFAULT '',
+        phase TEXT NOT NULL CHECK (phase IN ('evaluation', 'live')) DEFAULT 'evaluation',
+        status TEXT NOT NULL CHECK (status IN ('active', 'suspended')) DEFAULT 'active',
+        started_as_eval INTEGER NOT NULL DEFAULT 1,
+        ever_funded INTEGER NOT NULL DEFAULT 0,
+        opened_at TEXT NOT NULL,
+        funded_at TEXT,
+        closed_at TEXT,
+        notes TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )
+    `),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_accounts_firm_id ON accounts(firm_id)`),
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS transactions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        firm_id INTEGER REFERENCES firms(id) ON DELETE SET NULL,
+        account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+        type TEXT NOT NULL CHECK (type IN ('evaluation', 'reset', 'activation', 'payout', 'fee', 'refund')),
+        amount REAL NOT NULL CHECK (amount >= 0),
+        tx_date TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL CHECK (source IN ('manual', 'gmail', 'csv')) DEFAULT 'manual',
+        external_ref TEXT UNIQUE,
+        pending_review INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )
+    `),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_transactions_tx_date ON transactions(tx_date)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_transactions_account_id ON transactions(account_id)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_transactions_firm_id ON transactions(firm_id)`),
+    db.prepare(`
+      INSERT OR IGNORE INTO firms (name, slug, color, rules_notes) VALUES
+        ('Lucid Trading', 'lucid-trading', '#8b5cf6', 'Evaluaciones Flex / EOD. Regla de consistencia según plan (ej. 40%). Anota aquí límites de drawdown y retiros.'),
+        ('Tradeify', 'tradeify', '#6366f1', 'Evaluaciones Growth / Straight to Funded. Revisa reglas de consistencia y días mínimos antes de retiro.'),
+        ('Apex Trader Funding', 'apex', '#3b82f6', 'Trailing threshold intradía o EOD según cuenta. 30% consistencia y días mínimos en PA para solicitar retiro.'),
+        ('Topstep', 'topstep', '#10b981', 'Drawdown EOD. Regla de consistencia 50% en Combine y 5 días ganadores de $200+ en Express Funded para payout.'),
+        ('MyFundedFutures', 'myfundedfutures', '#f59e0b', 'Planes Starter / Expert / Milestone. Drawdown EOD en la mayoría de planes y política de consistencia según modalidad.'),
+        ('FTMO', 'ftmo', '#ec4899', '2 fases de evaluación (Challenge + Verification). Pérdida máxima diaria 5% y pérdida total 10%.')
+    `),
+  ]);
+}
