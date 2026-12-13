@@ -8,6 +8,10 @@ interface IntegrationsModalProps {
   open: boolean;
   onClose: () => void;
   webhookToken: string;
+  gmailStats?: {
+    totalEvents: number;
+    lastEventAt: string | null;
+  };
   onWebhookRegenerated: (token: string) => void;
   firms: Firm[];
   accounts: Account[];
@@ -80,6 +84,7 @@ export function IntegrationsModal({
   open,
   onClose,
   webhookToken,
+  gmailStats,
   onWebhookRegenerated,
   firms,
   accounts,
@@ -92,99 +97,160 @@ export function IntegrationsModal({
   const [csvStatus, setCsvStatus] = useState<string | null>(null);
   const [csvError, setCsvError] = useState<string | null>(null);
 
-  const webhookUrl =
-    typeof window !== "undefined" ? `${window.location.origin}/api/webhook/email` : "/api/webhook/email";
+  const origin = typeof window !== "undefined" ? window.location.origin : "";
+  const webhookUrl = `${origin}/api/webhook/email`;
+  const batchWebhookUrl = `${origin}/api/webhook/emails/batch`;
 
   const appsScriptCode = useMemo(() => {
     return `/**
- * Tracker Fondeo — Sincronizador 24/7 de recibos desde Gmail
- * 1) Crea una etiqueta llamada "Fondeo" en Gmail (y un filtro para tus prop firms / Rise / Stripe).
- * 2) Opcional: añade una API Key gratuita de Gemini en GEMINI_API_KEY para lectura inteligente.
- * 3) Activa un Activador (Trigger) por tiempo cada 15 minutos ejecutando processFondeoEmails().
+ * Tracker Fondeo — Sincronizador 24/7 e Histórico de Gmail (Lucid Trading + etiqueta Fondeo)
+ * - Escucha automáticamente: support@lucidtrading.com, admin@lucidtrading.com y etiqueta "Fondeo".
+ * - Primera vez: selecciona "importLucidHistory" arriba y pulsa Ejecutar.
+ * - 24/7 automático: crea un Activador por tiempo cada 10 o 15 min ejecutando "processFondeoEmails".
  */
-const TRACKER_WEBHOOK_URL = "${webhookUrl}";
+const TRACKER_BATCH_URL = "${batchWebhookUrl}";
 const TRACKER_TOKEN = "${webhookToken}";
-const SOURCE_LABEL = "Fondeo";
-const DONE_LABEL = "Fondeo/Procesado";
-const GEMINI_API_KEY = ""; // Opcional (https://aistudio.google.com/apikey)
+const BASE_QUERY = "(from:support@lucidtrading.com OR from:admin@lucidtrading.com OR label:Fondeo)";
+const LIVE_LOOKBACK_DAYS = 2;
+const HISTORY_AFTER = ""; // Opcional: "after:2026/01/01" para limitar histórico desde una fecha
+const CACHE_KEY = "TRACKER_SENT_IDS_V2";
 
 function processFondeoEmails() {
-  const sourceLabel = GmailApp.getUserLabelByName(SOURCE_LABEL);
-  if (!sourceLabel) return;
-  const doneLabel = GmailApp.getUserLabelByName(DONE_LABEL) || GmailApp.createLabel(DONE_LABEL);
+  const query = BASE_QUERY + " newer_than:" + LIVE_LOOKBACK_DAYS + "d";
+  const threads = GmailApp.search(query, 0, 50);
+  if (!threads.length) return;
 
-  const threads = sourceLabel.getThreads(0, 20);
-  threads.forEach((thread) => {
-    const alreadyDone = thread.getLabels().some((l) => l.getName() === DONE_LABEL);
-    if (alreadyDone) return;
+  const sentSet = loadIdCache();
+  const msgBatches = GmailApp.getMessagesForThreads(threads);
+  const pending = [];
 
-    const messages = thread.getMessages();
-    messages.forEach((msg) => {
-      const parsed = parseReceipt(msg);
-      if (parsed && parsed.amount > 0) {
-        sendToTracker({
-          messageId: msg.getId(),
-          from: msg.getFrom(),
-          subject: msg.getSubject(),
-          txDate: Utilities.formatDate(msg.getDate(), Session.getScriptTimeZone(), "yyyy-MM-dd"),
-          firmName: parsed.firmName,
-          type: parsed.type,
-          amount: parsed.amount,
-          description: parsed.description,
-          autoConfirm: false
-        });
+  for (let i = 0; i < msgBatches.length; i++) {
+    const msgs = msgBatches[i];
+    for (let j = 0; j < msgs.length; j++) {
+      const msg = msgs[j];
+      const id = msg.getId();
+      if (!sentSet[id]) {
+        pending.push({ ts: msg.getDate().getTime(), payload: buildEmailPayload(msg) });
       }
-    });
-
-    thread.addLabel(doneLabel);
-  });
-}
-
-function parseReceipt(msg) {
-  const subject = msg.getSubject() || "";
-  const body = (msg.getPlainBody() || "").slice(0, 3500);
-  const from = msg.getFrom() || "";
-
-  if (GEMINI_API_KEY) {
-    try {
-      const prompt = 'Extrae de este email un JSON estricto con {"firmName": string, "type": "evaluation"|"reset"|"activation"|"payout"|"fee"|"refund", "amount": number, "description": string}. Importe en USD.\\nFrom: ' + from + '\\nSubject: ' + subject + '\\nBody:\\n' + body;
-      const res = UrlFetchApp.fetch("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=" + GEMINI_API_KEY, {
-        method: "post",
-        contentType: "application/json",
-        payload: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: { responseMimeType: "application/json" }
-        })
-      });
-      const json = JSON.parse(res.getContentText());
-      const text = json.candidates?.[0]?.content?.parts?.[0]?.text;
-      if (text) return JSON.parse(text);
-    } catch (e) {}
+    }
   }
 
-  const text = (subject + " " + body).toLowerCase();
-  const amountMatch = (subject + " " + body).match(/(?:usd|\\$)\\s*([0-9]+(?:,[0-9]{3})*(?:\\.[0-9]{1,2})?)/i);
-  const amount = amountMatch ? Number(amountMatch[1].replace(/,/g, "")) : 0;
+  pending.sort(function (a, b) { return a.ts - b.ts; });
+  const newlySent = [];
 
-  let type = "evaluation";
-  if (/payout|withdrawal|retiro|sent you|payment from rise/i.test(text)) type = "payout";
-  else if (/reset/i.test(text)) type = "reset";
-  else if (/activation|funded/i.test(text)) type = "activation";
-  else if (/refund|reembolso/i.test(text)) type = "refund";
+  for (let i = 0; i < pending.length; i += 20) {
+    const slice = pending.slice(i, i + 20);
+    const ok = sendBatch(slice.map(function (x) { return x.payload; }));
+    if (ok) {
+      slice.forEach(function (x) { newlySent.push(x.payload.messageId); });
+    }
+  }
 
-  return { firmName: "", type: type, amount: amount, description: subject.slice(0, 90) };
+  if (newlySent.length > 0) saveIdCache(sentSet, newlySent);
+  Logger.log("Sincronizados: " + newlySent.length + " correos nuevos.");
 }
 
-function sendToTracker(payload) {
-  UrlFetchApp.fetch(TRACKER_WEBHOOK_URL, {
+function importLucidHistory() {
+  const startedAt = Date.now();
+  const query = HISTORY_AFTER ? BASE_QUERY + " " + HISTORY_AFTER : BASE_QUERY;
+  const allMessages = [];
+  let start = 0;
+
+  while (true) {
+    const threads = GmailApp.search(query, start, 50);
+    if (!threads.length) break;
+    const msgBatches = GmailApp.getMessagesForThreads(threads);
+    for (let i = 0; i < msgBatches.length; i++) {
+      const msgs = msgBatches[i];
+      for (let j = 0; j < msgs.length; j++) {
+        const msg = msgs[j];
+        allMessages.push({ ts: msg.getDate().getTime(), payload: buildEmailPayload(msg) });
+      }
+    }
+    if (threads.length < 50) break;
+    start += 50;
+    if (Date.now() - startedAt > 120000) {
+      Logger.log("Límite de lectura alcanzado; usa HISTORY_AFTER si hay miles de hilos.");
+      break;
+    }
+  }
+
+  // Cronológico estricto: de más antiguo a más reciente
+  allMessages.sort(function (a, b) { return a.ts - b.ts; });
+  let sentCount = 0;
+
+  for (let i = 0; i < allMessages.length; i += 25) {
+    if (Date.now() - startedAt > 220000) {
+      Logger.log("Pausa preventiva tras " + sentCount + " correos. Ejecuta de nuevo (el servidor evita duplicados).");
+      return;
+    }
+    const batch = allMessages.slice(i, i + 25).map(function (x) { return x.payload; });
+    if (sendBatch(batch)) sentCount += batch.length;
+  }
+
+  Logger.log("Importación completada. Correos procesados: " + sentCount);
+}
+
+function resetLocalCache() {
+  PropertiesService.getScriptProperties().deleteProperty(CACHE_KEY);
+  Logger.log("Caché local limpiada.");
+}
+
+function buildEmailPayload(msg) {
+  return {
+    messageId: msg.getId(),
+    from: msg.getFrom() || "",
+    subject: msg.getSubject() || "",
+    body: sanitizeBody(msg.getPlainBody() || ""),
+    txDate: Utilities.formatDate(msg.getDate(), Session.getScriptTimeZone(), "yyyy-MM-dd"),
+    receivedAt: msg.getDate().toISOString()
+  };
+}
+
+function sanitizeBody(raw) {
+  return String(raw || "")
+    .replace(/(?:^|\\n)\\s*(?:Your\\s+credentials|CREDENTIALS)\\b[\\s\\S]*/i, "\\n[credentials omitted]")
+    .replace(/(?:^|\\n)\\s*(?:Login|Password)\\b[^\\n]*(?:\\n[^\\n]+)?/gi, "")
+    .slice(0, 6000);
+}
+
+function sendBatch(emails) {
+  const res = UrlFetchApp.fetch(TRACKER_BATCH_URL, {
     method: "post",
     contentType: "application/json",
     headers: { "X-Webhook-Token": TRACKER_TOKEN },
-    payload: JSON.stringify(payload),
+    payload: JSON.stringify({ emails: emails }),
     muteHttpExceptions: true
   });
+  const code = res.getResponseCode();
+  if (code < 200 || code >= 300) {
+    Logger.log("Error HTTP " + code + ": " + res.getContentText());
+    return false;
+  }
+  return true;
+}
+
+function loadIdCache() {
+  try {
+    const raw = PropertiesService.getScriptProperties().getProperty(CACHE_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    const map = {};
+    arr.forEach(function (id) { map[id] = true; });
+    return map;
+  } catch (e) {
+    return {};
+  }
+}
+
+function saveIdCache(existingMap, newIds) {
+  const keys = Object.keys(existingMap);
+  newIds.forEach(function (id) {
+    if (!existingMap[id]) keys.push(id);
+  });
+  const trimmed = keys.slice(-400);
+  PropertiesService.getScriptProperties().setProperty(CACHE_KEY, JSON.stringify(trimmed));
 }`;
-  }, [webhookToken, webhookUrl]);
+  }, [batchWebhookUrl, webhookToken]);
 
   function copyText(key: string, value: string) {
     navigator.clipboard.writeText(value);
@@ -324,32 +390,53 @@ function sendToTracker(payload) {
 
       {tab === "gmail" ? (
         <div className="space-y-4">
+          {gmailStats && gmailStats.totalEvents > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-300">
+              <span className="font-semibold">
+                {gmailStats.totalEvents} correos sincronizados en Cloudflare D1
+              </span>
+              {gmailStats.lastEventAt && (
+                <span className="text-[11px] text-emerald-300/80">
+                  Último evento: {gmailStats.lastEventAt} UTC
+                </span>
+              )}
+            </div>
+          )}
+
           <div className="rounded-xl border border-[#232d45] bg-[#0f1524] p-4 text-xs text-slate-300 space-y-1.5">
-            <p className="font-semibold text-white">Cómo conectarlo gratis en 2 minutos:</p>
-            <p>1. En tu Gmail, crea un filtro para las facturas/retiros de tus empresas y aplícales la etiqueta <code className="rounded bg-[#1e273e] px-1.5 py-0.5 text-violet-300">Fondeo</code>.</p>
-            <p>2. Entra en <span className="text-violet-300">script.google.com</span>, crea un proyecto nuevo y pega el script de abajo.</p>
-            <p>3. En el relojito lateral (Activadores), programa <code className="rounded bg-[#1e273e] px-1.5 py-0.5 text-violet-300">processFondeoEmails</code> cada 15 minutos.</p>
-            <p>4. Los recibos llegarán automáticamente a tu Dashboard como <strong>pendientes de confirmar</strong> para que con 1 clic los asignes a la cuenta correcta.</p>
+            <p className="font-semibold text-white">Sincronización Lucid Trading en Gmail (24/7 + Histórico):</p>
+            <p>
+              1. El script lee automáticamente <code className="rounded bg-[#1e273e] px-1.5 py-0.5 text-violet-300">support@lucidtrading.com</code> y{" "}
+              <code className="rounded bg-[#1e273e] px-1.5 py-0.5 text-violet-300">admin@lucidtrading.com</code> (no necesitas filtros para Lucid; la etiqueta <code className="rounded bg-[#1e273e] px-1.5 py-0.5 text-violet-300">Fondeo</code> es opcional para otras empresas).
+            </p>
+            <p>2. Entra en <span className="text-violet-300">script.google.com</span> con tu cuenta Gmail, crea un proyecto nuevo y pega el script de abajo.</p>
+            <p>
+              3. <strong>Histórico inicial:</strong> selecciona <code className="rounded bg-[#1e273e] px-1.5 py-0.5 text-emerald-300">importLucidHistory</code> en el selector superior y pulsa <strong>Ejecutar</strong> para cargar correos pasados en orden cronológico.
+            </p>
+            <p>
+              4. <strong>Automático 24/7:</strong> en el icono de reloj (Activadores), programa <code className="rounded bg-[#1e273e] px-1.5 py-0.5 text-violet-300">processFondeoEmails</code> cada 10 o 15 minutos. Las compras, IDs, activaciones, suspensiones y retiros netos se actualizan solos.
+            </p>
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
-              <label className="mb-1 block text-xs text-slate-400">Webhook URL</label>
+              <label className="mb-1 block text-xs text-slate-400">Webhook Batch URL (Apps Script)</label>
               <div className="flex items-center gap-2">
                 <input
                   readOnly
-                  value={webhookUrl}
+                  value={batchWebhookUrl}
                   className="w-full rounded-xl border border-[#232d45] bg-[#0f1524] px-3 py-2 text-xs text-slate-200 outline-none"
                 />
                 <button
                   type="button"
-                  onClick={() => copyText("url", webhookUrl)}
+                  onClick={() => copyText("url", batchWebhookUrl)}
                   className="rounded-xl border border-[#232d45] bg-[#0f1524] p-2 text-slate-300 hover:text-white"
                   title="Copiar URL"
                 >
                   {copiedField === "url" ? <Check className="h-4 w-4 text-emerald-400" /> : <Copy className="h-4 w-4" />}
                 </button>
               </div>
+              <p className="mt-1 text-[10px] text-slate-500">Endpoint individual también activo: {webhookUrl}</p>
             </div>
 
             <div>

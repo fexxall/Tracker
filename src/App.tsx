@@ -347,6 +347,7 @@ export function App() {
         open={integrationsOpen}
         onClose={() => setIntegrationsOpen(false)}
         webhookToken={data?.webhookToken ?? ""}
+        gmailStats={data?.gmailStats}
         onWebhookRegenerated={(token) =>
           setData((prev) => (prev ? { ...prev, webhookToken: token } : prev))
         }

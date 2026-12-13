@@ -54,4 +54,8 @@ export interface BootstrapData {
   accounts: Account[];
   transactions: Transaction[];
   webhookToken: string;
+  gmailStats?: {
+    totalEvents: number;
+    lastEventAt: string | null;
+  };
 }

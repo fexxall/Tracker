@@ -8,6 +8,15 @@ import {
   verifyPassword,
 } from "./crypto";
 import { ensureSchemaReady } from "./schema";
+import {
+  isValidIsoDate,
+  processIncomingEmail,
+  todayIso,
+  toNonNegativeNumber,
+  VALID_TX_TYPES,
+  type IncomingEmailPayload,
+  type TransactionType,
+} from "./lucid";
 
 type AppEnv = {
   Bindings: Env;
@@ -16,27 +25,8 @@ type AppEnv = {
   };
 };
 
-type TransactionType = "evaluation" | "reset" | "activation" | "payout" | "fee" | "refund";
-
-const VALID_TX_TYPES = new Set<TransactionType>([
-  "evaluation",
-  "reset",
-  "activation",
-  "payout",
-  "fee",
-  "refund",
-]);
-
 const SESSION_COOKIE_NAME = "tracker_session";
 const SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 30; // 30 days
-
-function todayIso(): string {
-  return new Date().toISOString().slice(0, 10);
-}
-
-function isValidIsoDate(value: unknown): value is string {
-  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value);
-}
 
 function slugify(input: string): string {
   return input
@@ -50,12 +40,6 @@ function slugify(input: string): string {
 function parsePositiveId(raw: string): number | null {
   const n = Number(raw);
   return Number.isInteger(n) && n > 0 ? n : null;
-}
-
-function toNonNegativeNumber(raw: unknown): number | null {
-  const n = typeof raw === "number" ? raw : Number(raw);
-  if (!Number.isFinite(n) || n < 0) return null;
-  return Math.round(n * 100) / 100;
 }
 
 async function getSetting(db: D1Database, key: string): Promise<string | null> {
@@ -253,87 +237,83 @@ app.post("/api/auth/logout", async (c) => {
   return c.json({ ok: true });
 });
 
-// ---------------- Gmail 24/7 Webhook (Token Auth) ----------------
+// ---------------- Gmail 24/7 Webhooks (Token Auth) ----------------
+
+async function authorizeWebhook(db: D1Database, providedToken: string): Promise<boolean> {
+  const storedToken = await getSetting(db, "webhook_token");
+  return Boolean(storedToken && providedToken && (await timingSafeEqualStrings(providedToken, storedToken)));
+}
 
 app.post("/api/webhook/email", async (c) => {
-  const providedToken = c.req.header("X-Webhook-Token") ?? "";
-  const storedToken = await getSetting(c.env.DB, "webhook_token");
-
-  if (!storedToken || !providedToken || !(await timingSafeEqualStrings(providedToken, storedToken))) {
+  if (!(await authorizeWebhook(c.env.DB, c.req.header("X-Webhook-Token") ?? ""))) {
     return c.json({ error: "Token de webhook inválido." }, 401);
   }
 
-  const body = await c.req
-    .json<{
-      messageId?: string;
-      from?: string;
-      subject?: string;
-      txDate?: string;
-      firmName?: string;
-      type?: string;
-      amount?: number | string;
-      description?: string;
-      autoConfirm?: boolean;
-    }>()
-    .catch(() => null);
-
+  const body = await c.req.json<IncomingEmailPayload>().catch(() => null);
   if (!body) {
     return c.json({ error: "JSON inválido." }, 400);
   }
 
-  const amount = toNonNegativeNumber(body.amount);
-  if (amount === null) {
-    return c.json({ error: "El campo 'amount' debe ser un número válido >= 0." }, 400);
+  try {
+    const result = await processIncomingEmail(c.env.DB, body);
+    return c.json(result);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Error procesando email";
+    return c.json({ error: message }, 400);
+  }
+});
+
+app.post("/api/webhook/emails/batch", async (c) => {
+  if (!(await authorizeWebhook(c.env.DB, c.req.header("X-Webhook-Token") ?? ""))) {
+    return c.json({ error: "Token de webhook inválido." }, 401);
   }
 
-  const rawType = (body.type ?? "evaluation").toLowerCase().trim() as TransactionType;
-  const txType: TransactionType = VALID_TX_TYPES.has(rawType) ? rawType : "evaluation";
-  const txDate = isValidIsoDate(body.txDate) ? body.txDate : todayIso();
-
-  const firmsRes = await c.env.DB.prepare("SELECT id, name, slug FROM firms").all<{
-    id: number;
-    name: string;
-    slug: string;
-  }>();
-  const firms = firmsRes.results ?? [];
-
-  const searchText = [body.firmName ?? "", body.from ?? "", body.subject ?? ""].join(" ").toLowerCase();
-  const explicitFirm = (body.firmName ?? "").trim().toLowerCase();
-
-  let matchedFirm = firms.find((f) => f.name.toLowerCase() === explicitFirm || f.slug === explicitFirm);
-  if (!matchedFirm) {
-    matchedFirm = firms.find((f) => {
-      const nameLower = f.name.toLowerCase();
-      const firstWord = nameLower.split(" ")[0];
-      return (
-        searchText.includes(nameLower) ||
-        searchText.includes(f.slug) ||
-        (firstWord.length >= 4 && searchText.includes(firstWord))
-      );
-    });
+  const body = await c.req.json<{ emails?: IncomingEmailPayload[] }>().catch(() => null);
+  if (!body || !Array.isArray(body.emails)) {
+    return c.json({ error: "Se requiere un array 'emails'." }, 400);
+  }
+  if (body.emails.length > 50) {
+    return c.json({ error: "Máximo 50 emails por lote." }, 400);
   }
 
-  const externalRef = body.messageId ? `gmail:${body.messageId.trim()}` : null;
-  const pendingReview = body.autoConfirm ? 0 : 1;
-  const description =
-    (body.description ?? "").trim() ||
-    [body.firmName, body.subject].filter(Boolean).join(" · ") ||
-    "Recibo Gmail";
+  // Sort chronologically if timestamps are present
+  const sorted = [...body.emails].sort((a, b) => {
+    const ka = (a.receivedAt || a.txDate || "").trim();
+    const kb = (b.receivedAt || b.txDate || "").trim();
+    return ka.localeCompare(kb);
+  });
 
-  const result = await c.env.DB.prepare(
-    `INSERT OR IGNORE INTO transactions
-      (firm_id, account_id, type, amount, tx_date, description, source, external_ref, pending_review)
-     VALUES (?, NULL, ?, ?, ?, ?, 'gmail', ?, ?)`,
-  )
-    .bind(matchedFirm?.id ?? null, txType, amount, txDate, description, externalRef, pendingReview)
-    .run();
+  const results = [];
+  let processed = 0;
+  let duplicates = 0;
+  let ignored = 0;
+
+  for (const item of sorted) {
+    try {
+      const res = await processIncomingEmail(c.env.DB, item);
+      results.push(res);
+      if (res.duplicate) duplicates += 1;
+      else if (res.action === "ignored") ignored += 1;
+      else processed += 1;
+    } catch (err) {
+      results.push({
+        ok: false,
+        duplicate: false,
+        action: "error",
+        eventType: "error",
+        matchedFirm: null,
+        summary: err instanceof Error ? err.message : "Error procesando item",
+      });
+    }
+  }
 
   return c.json({
     ok: true,
-    inserted: (result.meta?.changes ?? 0) > 0,
-    duplicate: externalRef !== null && (result.meta?.changes ?? 0) === 0,
-    matchedFirm: matchedFirm?.name ?? null,
-    pendingReview: pendingReview === 1,
+    total: sorted.length,
+    processed,
+    duplicates,
+    ignored,
+    results,
   });
 });
 
@@ -347,7 +327,7 @@ app.use("/api/*", async (c, next) => {
   ) {
     return next();
   }
-  if (path === "/api/webhook/email") {
+  if (path === "/api/webhook/email" || path === "/api/webhook/emails/batch") {
     return next();
   }
 
@@ -396,7 +376,7 @@ app.post("/api/auth/change-password", async (c) => {
 // ---------------- Bootstrap ----------------
 
 app.get("/api/bootstrap", async (c) => {
-  const [firmsRes, accountsRes, txRes, webhookToken] = await Promise.all([
+  const [firmsRes, accountsRes, txRes, webhookToken, gmailStatsRow] = await Promise.all([
     c.env.DB.prepare("SELECT id, name, slug, color, rules_notes, created_at FROM firms ORDER BY id ASC").all(),
     c.env.DB.prepare(
       `SELECT id, firm_id, name, account_size, external_id, phase, status,
@@ -411,6 +391,9 @@ app.get("/api/bootstrap", async (c) => {
        ORDER BY tx_date DESC, id DESC`,
     ).all(),
     getSetting(c.env.DB, "webhook_token"),
+    c.env.DB.prepare(
+      "SELECT COUNT(*) AS totalEvents, MAX(created_at) AS lastEventAt FROM email_events",
+    ).first<{ totalEvents: number; lastEventAt: string | null }>(),
   ]);
 
   let finalWebhookToken = webhookToken;
@@ -424,6 +407,10 @@ app.get("/api/bootstrap", async (c) => {
     accounts: accountsRes.results ?? [],
     transactions: txRes.results ?? [],
     webhookToken: finalWebhookToken,
+    gmailStats: {
+      totalEvents: gmailStatsRow?.totalEvents ?? 0,
+      lastEventAt: gmailStatsRow?.lastEventAt ?? null,
+    },
   });
 });
 
