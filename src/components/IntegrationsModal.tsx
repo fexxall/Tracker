@@ -110,7 +110,7 @@ export function IntegrationsModal({
  */
 const TRACKER_BATCH_URL = "${batchWebhookUrl}";
 const TRACKER_TOKEN = "${webhookToken}";
-const BASE_QUERY = "(from:support@lucidtrading.com OR from:admin@lucidtrading.com OR label:Fondeo)";
+const BASE_QUERY = "(from:support@lucidtrading.com OR from:admin@lucidtrading.com OR from:orders@tradeify.co OR from:support@earn2trade.com OR (from:noreply@wise.com subject:\\"Money received from WORKMARKET\\") OR label:Fondeo)";
 const LIVE_LOOKBACK_DAYS = 2;
 const HISTORY_AFTER = ""; // Opcional: "after:2026/01/01" para limitar histórico desde una fecha
 const CACHE_KEY = "TRACKER_SENT_IDS_V2";
@@ -209,8 +209,8 @@ function buildEmailPayload(msg) {
 
 function sanitizeBody(raw) {
   return String(raw || "")
-    .replace(/(?:^|\\n)\\s*(?:Your\\s+credentials|CREDENTIALS)\\b[\\s\\S]*/i, "\\n[credentials omitted]")
-    .replace(/(?:^|\\n)\\s*(?:Login|Password)\\b[^\\n]*(?:\\n[^\\n]+)?/gi, "")
+    .replace(/(?:^|\\n)\\s*(?:Your\\s+credentials|CREDENTIALS|Log in with the credentials below)\\b[\\s\\S]*/i, "\\n[credentials omitted]")
+    .replace(/(?:^|\\n)\\s*(?:Login|Password|Username)\\b[^\\n]*(?:\\n[^\\n]+)?/gi, "")
     .slice(0, 6000);
 }
 
@@ -404,17 +404,18 @@ function saveIdCache(existingMap, newIds) {
           )}
 
           <div className="rounded-xl border border-[#232d45] bg-[#0f1524] p-4 text-xs text-slate-300 space-y-1.5">
-            <p className="font-semibold text-white">Sincronización Lucid Trading en Gmail (24/7 + Histórico):</p>
+            <p className="font-semibold text-white">Sincronización automática Gmail 24/7 (Lucid, Tradeify, Earn2Trade y Wise):</p>
             <p>
-              1. El script lee automáticamente <code className="rounded bg-[#1e273e] px-1.5 py-0.5 text-violet-300">support@lucidtrading.com</code> y{" "}
-              <code className="rounded bg-[#1e273e] px-1.5 py-0.5 text-violet-300">admin@lucidtrading.com</code> (no necesitas filtros para Lucid; la etiqueta <code className="rounded bg-[#1e273e] px-1.5 py-0.5 text-violet-300">Fondeo</code> es opcional para otras empresas).
+              1. El script escucha automáticamente <code className="rounded bg-[#1e273e] px-1.5 py-0.5 text-violet-300">lucidtrading.com</code>,{" "}
+              <code className="rounded bg-[#1e273e] px-1.5 py-0.5 text-violet-300">orders@tradeify.co</code>,{" "}
+              <code className="rounded bg-[#1e273e] px-1.5 py-0.5 text-violet-300">support@earn2trade.com</code> y comisiones de <code className="rounded bg-[#1e273e] px-1.5 py-0.5 text-violet-300">Wise (0,95 USD)</code> (la etiqueta <code className="rounded bg-[#1e273e] px-1.5 py-0.5 text-violet-300">Fondeo</code> es opcional para otras empresas).
             </p>
             <p>2. Entra en <span className="text-violet-300">script.google.com</span> con tu cuenta Gmail, crea un proyecto nuevo y pega el script de abajo.</p>
             <p>
-              3. <strong>Histórico inicial:</strong> selecciona <code className="rounded bg-[#1e273e] px-1.5 py-0.5 text-emerald-300">importLucidHistory</code> en el selector superior y pulsa <strong>Ejecutar</strong> para cargar correos pasados en orden cronológico.
+              3. <strong>Histórico inicial:</strong> como tus datos históricos ya se han conciliado directamente en la base de datos, <strong>no hace falta ejecutar <code className="rounded bg-[#1e273e] px-1 py-0.5 text-emerald-300">importLucidHistory</code></strong> (aunque si se ejecutase, el servidor evita duplicados automáticamente).
             </p>
             <p>
-              4. <strong>Automático 24/7:</strong> en el icono de reloj (Activadores), programa <code className="rounded bg-[#1e273e] px-1.5 py-0.5 text-violet-300">processFondeoEmails</code> cada 10 o 15 minutos. Las compras, IDs, activaciones, suspensiones y retiros netos se actualizan solos.
+              4. <strong>Automático 24/7:</strong> en el icono de reloj (Activadores), programa <code className="rounded bg-[#1e273e] px-1.5 py-0.5 text-violet-300">processFondeoEmails</code> cada 10 o 15 minutos para que entren solos todos los pedidos, activaciones, suspensiones y retiros futuros.
             </p>
           </div>
 

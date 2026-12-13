@@ -67,4 +67,5 @@ INSERT OR IGNORE INTO firms (name, slug, color, rules_notes) VALUES
   ('Apex Trader Funding', 'apex', '#3b82f6', 'Trailing threshold intradía o EOD según cuenta. 30% consistencia y días mínimos en PA para solicitar retiro.'),
   ('Topstep', 'topstep', '#10b981', 'Drawdown EOD. Regla de consistencia 50% en Combine y 5 días ganadores de $200+ en Express Funded para payout.'),
   ('MyFundedFutures', 'myfundedfutures', '#f59e0b', 'Planes Starter / Expert / Milestone. Drawdown EOD en la mayoría de planes y política de consistencia según modalidad.'),
-  ('FTMO', 'ftmo', '#ec4899', '2 fases de evaluación (Challenge + Verification). Pérdida máxima diaria 5% y pérdida total 10%.');
+  ('FTMO', 'ftmo', '#ec4899', '2 fases de evaluación (Challenge + Verification). Pérdida máxima diaria 5% y pérdida total 10%.'),
+  ('Earn2Trade', 'earn2trade', '#06b6d4', 'Trader Career Path (TCP) / Gauntlet Mini. Drawdown EOD, escalado de capital y retiros vía Rise (Bahia).');

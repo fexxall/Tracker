@@ -427,21 +427,62 @@ function splitAmountCents(totalAmount: number, count: number): number[] {
   return out;
 }
 
-async function resolveLucidFirmId(db: D1Database): Promise<number> {
+async function resolveFirm(
+  db: D1Database,
+  slug: string,
+  name: string,
+  color = "#8b5cf6",
+): Promise<number> {
+  const firstWord = name.toLowerCase().split(" ")[0];
   const existing = await db
-    .prepare("SELECT id FROM firms WHERE slug = 'lucid-trading' OR lower(name) LIKE '%lucid%' LIMIT 1")
+    .prepare("SELECT id FROM firms WHERE slug = ? OR lower(name) LIKE ? LIMIT 1")
+    .bind(slug, `%${firstWord}%`)
     .first<{ id: number }>();
   if (existing?.id) return existing.id;
 
   const created = await db
     .prepare(
       `INSERT INTO firms (name, slug, color, rules_notes)
-       VALUES ('Lucid Trading', 'lucid-trading', '#8b5cf6', '')
+       VALUES (?, ?, ?, '')
        RETURNING id`,
     )
+    .bind(name, slug, color)
     .first<{ id: number }>();
-  if (!created?.id) throw new Error("No se pudo resolver la empresa Lucid Trading");
+  if (!created?.id) throw new Error(`No se pudo resolver la empresa ${name}`);
   return created.id;
+}
+
+async function resolveLucidFirmId(db: D1Database): Promise<number> {
+  return resolveFirm(db, "lucid-trading", "Lucid Trading", "#8b5cf6");
+}
+
+function findMatchingApprovalSubset<
+  T extends { approved_amount: number },
+>(rows: T[], targetPayment: number): T[] | null {
+  let bestSubset: T[] | null = null;
+  let bestRatioDiff = Infinity;
+
+  function search(startIdx: number, chosen: T[], sumApproved: number) {
+    if (chosen.length >= 2) {
+      if (sumApproved >= targetPayment - 0.01 && targetPayment >= sumApproved * 0.7) {
+        const ratio = sumApproved > 0 ? targetPayment / sumApproved : 0;
+        const diff = Math.abs(ratio - 0.9);
+        if (diff < bestRatioDiff) {
+          bestRatioDiff = diff;
+          bestSubset = [...chosen];
+        }
+      }
+      if (chosen.length >= 5) return;
+    }
+    for (let i = startIdx; i < rows.length; i += 1) {
+      chosen.push(rows[i]);
+      search(i + 1, chosen, sumApproved + rows[i].approved_amount);
+      chosen.pop();
+    }
+  }
+
+  search(0, [], 0);
+  return bestSubset;
 }
 
 async function findSingleActiveAccount(
@@ -907,7 +948,7 @@ async function processLucidEmailEvent(
 
     summary = `Payout aprobado ($${parsed.approvedAmount.toFixed(2)} bruto)${extIdsJoined ? ` · ${extIdsJoined}` : ""}`;
   } else if (parsed.kind === "lucid_payout_sent") {
-    const approval = await db
+    const singleApproval = await db
       .prepare(
         `SELECT id, account_id, external_account_id, approved_amount
          FROM payout_approvals
@@ -928,37 +969,111 @@ async function processLucidEmailEvent(
       )
       .first<{ id: number; account_id: number | null; external_account_id: string; approved_amount: number }>();
 
-    eventAccountId = approval?.account_id ?? null;
+    if (singleApproval) {
+      eventAccountId = singleApproval.account_id ?? null;
 
-    if (parsed.paymentAmount > 0) {
-      const desc = approval
-        ? `Retiro neto Lucid${approval.external_account_id ? ` · ${approval.external_account_id}` : ""} (Aprobado $${approval.approved_amount.toFixed(2)})`
-        : "Retiro neto Lucid";
-      const extRef = messageId ? `gmail:${messageId}` : null;
-      const insertedTx = await db
-        .prepare(
-          `INSERT OR IGNORE INTO transactions
-            (firm_id, account_id, type, amount, tx_date, description, source, external_ref, pending_review)
-           VALUES (?, ?, 'payout', ?, ?, ?, 'gmail', ?, 0)
-           RETURNING id`,
-        )
-        .bind(lucidFirmId, eventAccountId, parsed.paymentAmount, parsed.processedDate, desc, extRef)
-        .first<{ id: number }>();
+      if (parsed.paymentAmount > 0) {
+        const desc = `Retiro neto Lucid${
+          singleApproval.external_account_id ? ` · ${singleApproval.external_account_id}` : ""
+        } (Aprobado $${singleApproval.approved_amount.toFixed(2)})`;
+        const extRef = messageId ? `gmail:${messageId}` : null;
+        const insertedTx = await db
+          .prepare(
+            `INSERT OR IGNORE INTO transactions
+              (firm_id, account_id, type, amount, tx_date, description, source, external_ref, pending_review)
+             VALUES (?, ?, 'payout', ?, ?, ?, 'gmail', ?, 0)
+             RETURNING id`,
+          )
+          .bind(lucidFirmId, eventAccountId, parsed.paymentAmount, parsed.processedDate, desc, extRef)
+          .first<{ id: number }>();
 
-      if (insertedTx?.id) {
-        eventTransactionId = insertedTx.id;
-        if (approval?.id) {
+        if (insertedTx?.id) {
+          eventTransactionId = insertedTx.id;
           await db
             .prepare("UPDATE payout_approvals SET matched_transaction_id = ? WHERE id = ?")
-            .bind(insertedTx.id, approval.id)
+            .bind(insertedTx.id, singleApproval.id)
             .run();
         }
       }
-    }
 
-    summary = `Retiro neto enviado ($${parsed.paymentAmount.toFixed(2)})${
-      approval?.external_account_id ? ` · ${approval.external_account_id}` : ""
-    }`;
+      summary = `Retiro neto enviado ($${parsed.paymentAmount.toFixed(2)})${
+        singleApproval.external_account_id ? ` · ${singleApproval.external_account_id}` : ""
+      }`;
+    } else {
+      // Try grouped payout match (multiple approved accounts paid in one combined transfer)
+      const candidatesRes = await db
+        .prepare(
+          `SELECT id, account_id, external_account_id, approved_amount
+           FROM payout_approvals
+           WHERE firm_id = ?
+             AND matched_transaction_id IS NULL
+             AND abs(julianday(approval_date) - julianday(?)) <= 5
+           ORDER BY approval_date ASC, id ASC
+           LIMIT 10`,
+        )
+        .bind(lucidFirmId, parsed.processedDate)
+        .all<{ id: number; account_id: number | null; external_account_id: string; approved_amount: number }>();
+
+      const candidates = candidatesRes.results ?? [];
+      const subset = parsed.paymentAmount > 0 ? findMatchingApprovalSubset(candidates, parsed.paymentAmount) : null;
+
+      if (subset && subset.length >= 2) {
+        const totalApproved = subset.reduce((acc, a) => acc + a.approved_amount, 0);
+        const totalCents = Math.round(parsed.paymentAmount * 100);
+        let assignedCents = 0;
+
+        for (let idx = 0; idx < subset.length; idx += 1) {
+          const appr = subset[idx];
+          const cents =
+            idx === subset.length - 1
+              ? totalCents - assignedCents
+              : Math.round(totalCents * (appr.approved_amount / totalApproved));
+          assignedCents += cents;
+          const netShare = cents / 100;
+
+          if (eventAccountId === null) eventAccountId = appr.account_id ?? null;
+          const desc = `Retiro neto Lucid${
+            appr.external_account_id ? ` · ${appr.external_account_id}` : ""
+          } (Pago agrupado $${parsed.paymentAmount.toFixed(2)} / Aprobado $${appr.approved_amount.toFixed(2)})`;
+          const extRef = messageId ? `gmail:${messageId}:${idx + 1}` : null;
+
+          const insertedTx = await db
+            .prepare(
+              `INSERT OR IGNORE INTO transactions
+                (firm_id, account_id, type, amount, tx_date, description, source, external_ref, pending_review)
+               VALUES (?, ?, 'payout', ?, ?, ?, 'gmail', ?, 0)
+               RETURNING id`,
+            )
+            .bind(lucidFirmId, appr.account_id ?? null, netShare, parsed.processedDate, desc, extRef)
+            .first<{ id: number }>();
+
+          if (insertedTx?.id) {
+            if (eventTransactionId === null) eventTransactionId = insertedTx.id;
+            await db
+              .prepare("UPDATE payout_approvals SET matched_transaction_id = ? WHERE id = ?")
+              .bind(insertedTx.id, appr.id)
+              .run();
+          }
+        }
+
+        summary = `Retiro neto agrupado ($${parsed.paymentAmount.toFixed(2)}) en ${subset.length} cuentas`;
+      } else {
+        if (parsed.paymentAmount > 0) {
+          const extRef = messageId ? `gmail:${messageId}` : null;
+          const insertedTx = await db
+            .prepare(
+              `INSERT OR IGNORE INTO transactions
+                (firm_id, account_id, type, amount, tx_date, description, source, external_ref, pending_review)
+               VALUES (?, NULL, 'payout', ?, ?, 'Retiro neto Lucid', 'gmail', ?, 0)
+               RETURNING id`,
+            )
+            .bind(lucidFirmId, parsed.paymentAmount, parsed.processedDate, extRef)
+            .first<{ id: number }>();
+          eventTransactionId = insertedTx?.id ?? null;
+        }
+        summary = `Retiro neto enviado ($${parsed.paymentAmount.toFixed(2)})`;
+      }
+    }
   } else {
     action = "ignored";
     summary = subject ? `Ignorado: ${subject.slice(0, 80)}` : "Email de Lucid ignorado";
@@ -1000,6 +1115,357 @@ async function processLucidEmailEvent(
   };
 }
 
+async function processTradeifyEmailEvent(
+  db: D1Database,
+  payload: IncomingEmailPayload,
+  messageId: string,
+): Promise<EmailProcessResult> {
+  const sender = (payload.from ?? "").trim();
+  const subject = (payload.subject ?? "").trim();
+  const body = (payload.body ?? "").trim();
+  const receivedAt = (payload.receivedAt ?? "").trim();
+  const fallbackDate = isValidIsoDate(payload.txDate) ? payload.txDate : todayIso();
+  const tradeifyFirmId = await resolveFirm(db, "tradeify", "Tradeify", "#6366f1");
+
+  let eventType = "tradeify_ignored";
+  let action = "ignored";
+  let eventAccountId: number | null = null;
+  let eventTransactionId: number | null = null;
+  let eventDate = fallbackDate;
+  let summary = subject ? `Ignorado: ${subject.slice(0, 80)}` : "Email Tradeify ignorado";
+
+  if (/order\s+is\s+confirmed|order\s+receipt/i.test(subject) || (/order\s+details/i.test(body) && /\bTotal\b/i.test(body))) {
+    eventType = "tradeify_order_confirmed";
+    action = eventType;
+
+    const orderNumber = body.match(/Order\s+Number\s+(?:Order\s+Date\s+)?([0-9A-Z-]+)/i)?.[1]?.trim() ?? "";
+    const rawOrderDate = body.match(
+      /Order\s+Date(?:\s+[0-9A-Z-]+)?\s+([A-Za-z]+\s+\d{1,2},\s*\d{4}|\d{1,2}\/\d{1,2}\/\d{4}|\d{4}-\d{2}-\d{2})/i,
+    )?.[1];
+    eventDate = parseDateToIso(rawOrderDate, fallbackDate);
+
+    const totalMatch =
+      body.match(/(?:^|[^a-zA-Z])Total\s*:?\s*\$?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i) ??
+      body.match(/Subtotal\s*:?\s*\$?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i);
+    const totalAmount = parseUsdAmount(totalMatch?.[1]);
+
+    const prodSection = body.match(/Product\s+Qty\s+Price\s*([\s\S]*?)(?:\bSubtotal\b|\bTotal\b)/i)?.[1] ?? "";
+    const firstProdLine =
+      prodSection
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find(Boolean) ?? "Tradeify";
+    const productName = firstProdLine.replace(/\s+\d+\s+\$?\s*[0-9][0-9,]*(?:\.[0-9]{1,2})?$/, "").trim() || "Tradeify";
+    const txType: TransactionType = /\breset\b/i.test(productName) ? "reset" : "evaluation";
+    const accountSize = parseSizeFromText(productName);
+
+    if (txType === "evaluation") {
+      const accNotes = orderNumber ? `Pedido #${orderNumber} · Esperando Account ID` : "Esperando Account ID";
+      const createdAcc = await db
+        .prepare(
+          `INSERT INTO accounts
+            (firm_id, name, account_size, external_id, phase, status, started_as_eval, ever_funded, opened_at, notes)
+           VALUES (?, ?, ?, '', 'evaluation', 'active', 1, 0, ?, ?)
+           RETURNING id`,
+        )
+        .bind(tradeifyFirmId, productName, accountSize, eventDate, accNotes)
+        .first<{ id: number }>();
+      eventAccountId = createdAcc?.id ?? null;
+    } else {
+      const singleAcc = await findSingleActiveAccount(db, tradeifyFirmId, "evaluation", accountSize);
+      eventAccountId = singleAcc?.id ?? null;
+    }
+
+    if (totalAmount > 0) {
+      const desc = [productName, orderNumber ? `Pedido #${orderNumber}` : ""].filter(Boolean).join(" · ");
+      const extRef = messageId ? `gmail:${messageId}` : null;
+      const insertedTx = await db
+        .prepare(
+          `INSERT OR IGNORE INTO transactions
+            (firm_id, account_id, type, amount, tx_date, description, source, external_ref, pending_review)
+           VALUES (?, ?, ?, ?, ?, ?, 'gmail', ?, 0)
+           RETURNING id`,
+        )
+        .bind(tradeifyFirmId, eventAccountId, txType, totalAmount, eventDate, desc, extRef)
+        .first<{ id: number }>();
+      eventTransactionId = insertedTx?.id ?? null;
+    }
+
+    summary = `Tradeify ${productName} ($${totalAmount.toFixed(2)})`;
+  } else if (/tradovate\s+account\s+is\s+ready/i.test(subject) && /Account\s+Details/i.test(body) && /Account\s+Name/i.test(body)) {
+    const safeSlice = body.split(/Getting\s+Started|Credentials/i)[0] ?? body;
+    const accountName = safeSlice.match(/Account\s+Name[\s:\r\n]+(TDFY[A-Z0-9]+)/i)?.[1]?.toUpperCase() ?? "";
+    const orderId = safeSlice.match(/Order\s+ID[\s:\r\n]+([0-9A-Z-]+)/i)?.[1]?.trim() ?? "";
+
+    if (accountName) {
+      eventType = "tradeify_account_ready";
+      action = eventType;
+      const existing = await db
+        .prepare("SELECT id FROM accounts WHERE firm_id = ? AND external_id = ? LIMIT 1")
+        .bind(tradeifyFirmId, accountName)
+        .first<{ id: number }>();
+
+      if (existing?.id) {
+        eventAccountId = existing.id;
+      } else {
+        const byOrder = orderId
+          ? await db
+              .prepare(
+                `SELECT id, name, account_size, notes
+                 FROM accounts
+                 WHERE firm_id = ? AND external_id = '' AND notes LIKE ?
+                 ORDER BY id ASC LIMIT 1`,
+              )
+              .bind(tradeifyFirmId, `%Pedido #${orderId}%`)
+              .first<{ id: number; name: string; account_size: number; notes: string }>()
+          : null;
+
+        const candidate =
+          byOrder ??
+          (await db
+            .prepare(
+              `SELECT id, name, account_size, notes
+               FROM accounts
+               WHERE firm_id = ? AND external_id = '' AND phase = 'evaluation'
+               ORDER BY opened_at ASC, id ASC LIMIT 1`,
+            )
+            .bind(tradeifyFirmId)
+            .first<{ id: number; name: string; account_size: number; notes: string }>());
+
+        const suffix = accountName.slice(-4);
+        if (candidate?.id) {
+          const newName = candidate.name.includes(`#${suffix}`)
+            ? candidate.name
+            : `${candidate.name} · #${suffix}`;
+          const newNotes = orderId
+            ? appendNote(removeWaitingNote(candidate.notes), `Pedido #${orderId}`)
+            : removeWaitingNote(candidate.notes);
+          await db
+            .prepare("UPDATE accounts SET external_id = ?, name = ?, notes = ? WHERE id = ?")
+            .bind(accountName, newName, newNotes, candidate.id)
+            .run();
+          eventAccountId = candidate.id;
+        } else {
+          const sizeFromId = Number(accountName.match(/TDFY[A-Z]*?(25|50|100|150)/)?.[1] ?? 0) * 1000;
+          const created = await db
+            .prepare(
+              `INSERT INTO accounts
+                (firm_id, name, account_size, external_id, phase, status, started_as_eval, ever_funded, opened_at, notes)
+               VALUES (?, ?, ?, ?, 'evaluation', 'active', 1, 0, ?, ?)
+               RETURNING id`,
+            )
+            .bind(
+              tradeifyFirmId,
+              `Tradeify ${formatSizeShort(sizeFromId)} · #${suffix}`,
+              sizeFromId,
+              accountName,
+              eventDate,
+              orderId ? `Pedido #${orderId}` : "",
+            )
+            .first<{ id: number }>();
+          eventAccountId = created?.id ?? null;
+        }
+      }
+      summary = `Tradeify ID asignado: ${accountName}`;
+    }
+  }
+
+  await recordEmailEvent(db, {
+    messageId,
+    sender,
+    subject,
+    eventType,
+    txDate: eventDate,
+    receivedAt,
+    firmId: tradeifyFirmId,
+    accountId: eventAccountId,
+    transactionId: eventTransactionId,
+    summary,
+  });
+
+  return {
+    ok: true,
+    duplicate: false,
+    action,
+    eventType,
+    matchedFirm: "Tradeify",
+    inserted: eventTransactionId !== null,
+    pendingReview: false,
+    accountId: eventAccountId,
+    transactionId: eventTransactionId,
+    summary,
+  };
+}
+
+async function processEarn2TradeEmailEvent(
+  db: D1Database,
+  payload: IncomingEmailPayload,
+  messageId: string,
+): Promise<EmailProcessResult> {
+  const sender = (payload.from ?? "").trim();
+  const subject = (payload.subject ?? "").trim();
+  const body = (payload.body ?? "").trim();
+  const receivedAt = (payload.receivedAt ?? "").trim();
+  const eventDate = isValidIsoDate(payload.txDate) ? payload.txDate : todayIso();
+  const e2tFirmId = await resolveFirm(db, "earn2trade", "Earn2Trade", "#06b6d4");
+
+  let eventType = "earn2trade_ignored";
+  let action = "ignored";
+  let eventAccountId: number | null = null;
+  let eventTransactionId: number | null = null;
+  let summary = subject ? `Ignorado: ${subject.slice(0, 80)}` : "Email Earn2Trade ignorado";
+
+  const chargeMatch =
+    body.match(/for\s+this\s+\$?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s+charge/i) ??
+    body.match(/(?:^|[^a-zA-Z])Total\s*:?\s*\$?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/i);
+
+  if (/receipt/i.test(subject)) {
+    eventType = "earn2trade_receipt";
+    action = eventType;
+    const amount = parseUsdAmount(chargeMatch?.[1]);
+    const receiptId = body.match(/charge\s+is:\s*([a-z0-9-]+)/i)?.[1]?.trim() ?? "";
+
+    const accName = amount === 0 ? "Earn2Trade TCP (Gratis)" : "Earn2Trade Evaluación";
+    const accNotes =
+      amount === 0
+        ? "Evaluación gratuita ($0.00)"
+        : receiptId
+          ? `Receipt ${receiptId.slice(0, 12)}`
+          : "";
+    const createdAcc = await db
+      .prepare(
+        `INSERT INTO accounts
+          (firm_id, name, account_size, external_id, phase, status, started_as_eval, ever_funded, opened_at, notes)
+         VALUES (?, ?, 0, '', 'evaluation', 'active', 1, 0, ?, ?)
+         RETURNING id`,
+      )
+      .bind(e2tFirmId, accName, eventDate, accNotes)
+      .first<{ id: number }>();
+    eventAccountId = createdAcc?.id ?? null;
+
+    if (amount > 0) {
+      const extRef = messageId ? `gmail:${messageId}` : null;
+      const insertedTx = await db
+        .prepare(
+          `INSERT OR IGNORE INTO transactions
+            (firm_id, account_id, type, amount, tx_date, description, source, external_ref, pending_review)
+           VALUES (?, ?, 'evaluation', ?, ?, ?, 'gmail', ?, 0)
+           RETURNING id`,
+        )
+        .bind(
+          e2tFirmId,
+          eventAccountId,
+          amount,
+          eventDate,
+          `Earn2Trade Evaluación${receiptId ? ` · ${receiptId.slice(0, 8)}` : ""}`,
+          extRef,
+        )
+        .first<{ id: number }>();
+      eventTransactionId = insertedTx?.id ?? null;
+    }
+
+    summary = `Earn2Trade recibo ($${amount.toFixed(2)})`;
+  } else if (/reset/i.test(subject)) {
+    eventType = "earn2trade_reset";
+    action = eventType;
+    const amount = parseUsdAmount(chargeMatch?.[1]);
+    const singleAcc = await findSingleActiveAccount(db, e2tFirmId, "evaluation", 0);
+    eventAccountId = singleAcc?.id ?? null;
+
+    if (amount > 0) {
+      const extRef = messageId ? `gmail:${messageId}` : null;
+      const insertedTx = await db
+        .prepare(
+          `INSERT OR IGNORE INTO transactions
+            (firm_id, account_id, type, amount, tx_date, description, source, external_ref, pending_review)
+           VALUES (?, ?, 'reset', ?, ?, 'Reset Earn2Trade', 'gmail', ?, 0)
+           RETURNING id`,
+        )
+        .bind(e2tFirmId, eventAccountId, amount, eventDate, extRef)
+        .first<{ id: number }>();
+      eventTransactionId = insertedTx?.id ?? null;
+    }
+
+    summary = `Earn2Trade reset ($${amount.toFixed(2)})`;
+  }
+
+  await recordEmailEvent(db, {
+    messageId,
+    sender,
+    subject,
+    eventType,
+    txDate: eventDate,
+    receivedAt,
+    firmId: e2tFirmId,
+    accountId: eventAccountId,
+    transactionId: eventTransactionId,
+    summary,
+  });
+
+  return {
+    ok: true,
+    duplicate: false,
+    action,
+    eventType,
+    matchedFirm: "Earn2Trade",
+    inserted: eventTransactionId !== null,
+    pendingReview: false,
+    accountId: eventAccountId,
+    transactionId: eventTransactionId,
+    summary,
+  };
+}
+
+async function processWiseFeeEmailEvent(
+  db: D1Database,
+  payload: IncomingEmailPayload,
+  messageId: string,
+): Promise<EmailProcessResult> {
+  const sender = (payload.from ?? "").trim();
+  const subject = (payload.subject ?? "").trim();
+  const receivedAt = (payload.receivedAt ?? "").trim();
+  const eventDate = isValidIsoDate(payload.txDate) ? payload.txDate : todayIso();
+  const lucidFirmId = await resolveLucidFirmId(db);
+  const extRef = messageId ? `gmail:${messageId}` : null;
+
+  const insertedTx = await db
+    .prepare(
+      `INSERT OR IGNORE INTO transactions
+        (firm_id, account_id, type, amount, tx_date, description, source, external_ref, pending_review)
+       VALUES (?, NULL, 'fee', 0.95, ?, 'Comisión traspaso WorkMarket → Wise', 'gmail', ?, 0)
+       RETURNING id`,
+    )
+    .bind(lucidFirmId, eventDate, extRef)
+    .first<{ id: number }>();
+
+  const summary = "Comisión traspaso WorkMarket → Wise ($0.95)";
+  await recordEmailEvent(db, {
+    messageId,
+    sender,
+    subject,
+    eventType: "wise_workmarket_fee",
+    txDate: eventDate,
+    receivedAt,
+    firmId: lucidFirmId,
+    accountId: null,
+    transactionId: insertedTx?.id ?? null,
+    summary,
+  });
+
+  return {
+    ok: true,
+    duplicate: false,
+    action: "wise_workmarket_fee",
+    eventType: "wise_workmarket_fee",
+    matchedFirm: "Lucid Trading",
+    inserted: Boolean(insertedTx?.id),
+    pendingReview: false,
+    accountId: null,
+    transactionId: insertedTx?.id ?? null,
+    summary,
+  };
+}
+
 export async function processIncomingEmail(
   db: D1Database,
   payload: IncomingEmailPayload,
@@ -1031,6 +1497,21 @@ export async function processIncomingEmail(
 
   if (isLucidSender(sender) || /^lucid(\s+trading)?$/i.test((payload.firmName ?? "").trim())) {
     return processLucidEmailEvent(db, payload, messageId);
+  }
+
+  // Tradeify (orders@tradeify.co)
+  if (/@tradeify\.co\b/i.test(sender)) {
+    return processTradeifyEmailEvent(db, payload, messageId);
+  }
+
+  // Earn2Trade (support@earn2trade.com)
+  if (/@earn2trade\.com\b/i.test(sender)) {
+    return processEarn2TradeEmailEvent(db, payload, messageId);
+  }
+
+  // Wise transfer fee from WorkMarket (noreply@wise.com)
+  if (/@wise\.com\b/i.test(sender) && /money\s+received\s+from\s+workmarket/i.test(subject)) {
+    return processWiseFeeEmailEvent(db, payload, messageId);
   }
 
   // Generic (non-Lucid) email ingestion via "Fondeo" label
