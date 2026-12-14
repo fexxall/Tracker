@@ -7,6 +7,7 @@ import {
   PlayCircle,
   Plus,
   RotateCcw,
+  Search,
   Trash2,
 } from "lucide-react";
 import { Modal } from "../components/Modal";
@@ -43,6 +44,7 @@ export function AccountsView({
   const [phaseFilter, setPhaseFilter] = useState<"all" | AccountPhase>("all");
   const [statusFilter, setStatusFilter] = useState<"all" | AccountStatus>("active");
   const [firmFilter, setFirmFilter] = useState<string>("all");
+  const [searchQuery, setSearchQuery] = useState("");
 
   // New Account Modal
   const [createOpen, setCreateOpen] = useState(false);
@@ -65,6 +67,7 @@ export function AccountsView({
   const [quickAmount, setQuickAmount] = useState("");
   const [quickDate, setQuickDate] = useState(todayIso());
   const [quickDesc, setQuickDesc] = useState("");
+  const [quickExternalId, setQuickExternalId] = useState("");
   const [savingQuick, setSavingQuick] = useState(false);
   const [quickError, setQuickError] = useState<string | null>(null);
 
@@ -94,13 +97,19 @@ export function AccountsView({
   }, [transactions]);
 
   const filteredAccounts = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
     return accounts.filter((a) => {
       if (phaseFilter !== "all" && a.phase !== phaseFilter) return false;
       if (statusFilter !== "all" && a.status !== statusFilter) return false;
       if (firmFilter !== "all" && String(a.firm_id) !== firmFilter) return false;
+      if (q) {
+        const firmName = firmMap.get(a.firm_id)?.name ?? "";
+        const haystack = `${a.name} ${a.external_id} ${a.notes} ${firmName}`.toLowerCase();
+        if (!haystack.includes(q)) return false;
+      }
       return true;
     });
-  }, [accounts, firmFilter, phaseFilter, statusFilter]);
+  }, [accounts, firmFilter, firmMap, phaseFilter, searchQuery, statusFilter]);
 
   function openCreateModal() {
     setNewFirmId(firms[0] ? String(firms[0].id) : "");
@@ -150,6 +159,7 @@ export function AccountsView({
     setQuickAmount(kind === "activate" ? "0" : "");
     setQuickDate(todayIso());
     setQuickDesc("");
+    setQuickExternalId("");
     setQuickError(null);
   }
 
@@ -167,7 +177,10 @@ export function AccountsView({
     try {
       const payload = { amount: amt, tx_date: quickDate, description: quickDesc.trim() || undefined };
       if (quickAction.kind === "reset") {
-        await api.resetAccount(quickAction.account.id, payload);
+        await api.resetAccount(quickAction.account.id, {
+          ...payload,
+          new_external_id: quickExternalId.trim() || undefined,
+        });
       } else if (quickAction.kind === "activate") {
         await api.activateAccount(quickAction.account.id, payload);
       } else {
@@ -304,6 +317,17 @@ export function AccountsView({
               ))}
             </select>
           </div>
+
+          <div className="relative flex-1 min-w-[180px] sm:max-w-[240px]">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Buscar ID, nombre o nota..."
+              className="w-full rounded-xl border border-[#232d45] bg-[#0f1524] py-1.5 pl-8 pr-3 text-xs text-slate-200 placeholder:text-slate-500 outline-none focus:border-violet-500"
+            />
+          </div>
         </div>
 
         <button
@@ -354,7 +378,9 @@ export function AccountsView({
                       <td className="px-5 py-3.5 font-medium text-white">
                         <div>{acc.name}</div>
                         {acc.external_id && (
-                          <div className="text-[10px] text-slate-500">NT: {acc.external_id}</div>
+                          <div className="font-mono text-[11px] text-slate-400">
+                            ID: {acc.external_id}
+                          </div>
                         )}
                       </td>
                       <td className="px-4 py-3.5">
@@ -550,13 +576,13 @@ export function AccountsView({
 
           <div>
             <label className="mb-1.5 block text-xs font-medium text-slate-300">
-              ID de cuenta / NinjaTrader (opcional)
+              ID de cuenta (opcional)
             </label>
             <input
               type="text"
               value={newExternalId}
               onChange={(e) => setNewExternalId(e.target.value)}
-              placeholder="Ej. LUCID-12345"
+              placeholder="Ej. LFE02571398580060"
               className="w-full rounded-xl border border-[#232d45] bg-[#0f1524] px-3 py-2.5 text-sm text-white outline-none focus:border-violet-500"
             />
           </div>
@@ -640,6 +666,26 @@ export function AccountsView({
               />
             </div>
           </div>
+
+          {quickAction?.kind === "reset" && (
+            <>
+              <div>
+                <label className="mb-1.5 block text-xs font-medium text-slate-300">
+                  Nuevo ID de cuenta (opcional)
+                </label>
+                <input
+                  type="text"
+                  value={quickExternalId}
+                  onChange={(e) => setQuickExternalId(e.target.value)}
+                  placeholder="Ej. LFE02571398580061"
+                  className="w-full rounded-xl border border-[#232d45] bg-[#0f1524] px-3 py-2.5 text-sm text-white outline-none focus:border-violet-500"
+                />
+              </div>
+              <p className="rounded-xl border border-amber-500/20 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                Al resetear se suspenderá esta evaluación y se creará una nueva evaluación con su propio historial.
+              </p>
+            </>
+          )}
 
           <div>
             <label className="mb-1.5 block text-xs font-medium text-slate-300">
@@ -762,7 +808,7 @@ export function AccountsView({
                   />
                 </div>
                 <div>
-                  <label className="mb-1.5 block text-xs font-medium text-slate-300">ID NinjaTrader</label>
+                  <label className="mb-1.5 block text-xs font-medium text-slate-300">ID de cuenta</label>
                   <input
                     type="text"
                     value={editExternalId}

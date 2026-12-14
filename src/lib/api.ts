@@ -82,11 +82,17 @@ export const api = {
     }),
   deleteAccount: (id: number) =>
     request<{ ok: boolean }>(`/api/accounts/${id}`, { method: "DELETE" }),
-  resetAccount: (id: number, payload: { amount: number; tx_date: string; description?: string }) =>
-    request<{ account: Account; transaction: Transaction }>(`/api/accounts/${id}/reset`, {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
+  resetAccount: (
+    id: number,
+    payload: { amount: number; tx_date: string; description?: string; new_external_id?: string },
+  ) =>
+    request<{ account: Account; previousAccount?: Account; transaction: Transaction | null }>(
+      `/api/accounts/${id}/reset`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
   activateAccount: (id: number, payload: { amount: number; tx_date: string; description?: string }) =>
     request<{ account: Account; transaction: Transaction | null }>(`/api/accounts/${id}/activate`, {
       method: "POST",

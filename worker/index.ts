@@ -643,35 +643,52 @@ app.post("/api/accounts/:id/reset", async (c) => {
   const id = parsePositiveId(c.req.param("id"));
   if (!id) return c.json({ error: "ID inválido." }, 400);
 
-  const account = await c.env.DB.prepare("SELECT id, firm_id, name FROM accounts WHERE id = ?")
+  const account = await c.env.DB.prepare(
+    "SELECT id, firm_id, name, account_size, notes FROM accounts WHERE id = ?",
+  )
     .bind(id)
-    .first<{ id: number; firm_id: number; name: string }>();
+    .first<{ id: number; firm_id: number; name: string; account_size: number; notes: string }>();
   if (!account) return c.json({ error: "Cuenta no encontrada." }, 404);
 
   const body = await c.req
-    .json<{ amount?: number; tx_date?: string; description?: string }>()
+    .json<{ amount?: number; tx_date?: string; description?: string; new_external_id?: string }>()
     .catch(() => null);
   const amount = toNonNegativeNumber(body?.amount);
   if (amount === null) return c.json({ error: "Importe inválido." }, 400);
   const txDate = isValidIsoDate(body?.tx_date) ? body.tx_date : todayIso();
   const description = (body?.description ?? "").trim() || `Reset de evaluación · ${account.name}`;
+  const newExternalId = (body?.new_external_id ?? "").trim().toUpperCase();
+  const baseName = account.name.replace(/\s*·\s*#[A-Za-z0-9]{4}$/, "").trim();
+  const newName = newExternalId ? `${baseName} · #${newExternalId.slice(-4)}` : `${baseName} (Reset)`;
+  const prevNotes = account.notes ? `${account.notes} | Reseteada (${txDate})` : `Reseteada (${txDate})`;
 
-  const [updatedAcc, tx] = await Promise.all([
-    c.env.DB.prepare(
-      "UPDATE accounts SET status = 'active', closed_at = NULL WHERE id = ? RETURNING *",
-    )
-      .bind(id)
-      .first(),
-    c.env.DB.prepare(
+  const previousAccount = await c.env.DB.prepare(
+    "UPDATE accounts SET status = 'suspended', closed_at = COALESCE(closed_at, ?), notes = ? WHERE id = ? RETURNING *",
+  )
+    .bind(txDate, prevNotes, id)
+    .first();
+
+  const newAccount = await c.env.DB.prepare(
+    `INSERT INTO accounts
+      (firm_id, name, account_size, external_id, phase, status, started_as_eval, ever_funded, opened_at, notes)
+     VALUES (?, ?, ?, ?, 'evaluation', 'active', 1, 0, ?, ?)
+     RETURNING *`,
+  )
+    .bind(account.firm_id, newName, account.account_size, newExternalId, txDate, `Reset de ${account.name}`)
+    .first<{ id: number }>();
+
+  let tx = null;
+  if (amount > 0 && newAccount?.id) {
+    tx = await c.env.DB.prepare(
       `INSERT INTO transactions (firm_id, account_id, type, amount, tx_date, description, source, pending_review)
        VALUES (?, ?, 'reset', ?, ?, ?, 'manual', 0)
        RETURNING *`,
     )
-      .bind(account.firm_id, account.id, amount, txDate, description)
-      .first(),
-  ]);
+      .bind(account.firm_id, newAccount.id, amount, txDate, description)
+      .first();
+  }
 
-  return c.json({ account: updatedAcc, transaction: tx });
+  return c.json({ account: newAccount, previousAccount, transaction: tx });
 });
 
 app.post("/api/accounts/:id/activate", async (c) => {
