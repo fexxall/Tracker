@@ -120,6 +120,9 @@ export function DashboardView({
     const liveWithPayout = liveAccounts.filter((a) => payoutAccountIds.has(a.id)).length;
     const payoutRatio =
       liveAccounts.length > 0 ? (liveWithPayout / liveAccounts.length) * 100 : 0;
+    const accountsWithPayout = rangeAccounts.filter((a) => payoutAccountIds.has(a.id)).length;
+    const totalPayoutRatio =
+      rangeAccounts.length > 0 ? (accountsWithPayout / rangeAccounts.length) * 100 : 0;
 
     let totalExpenses = 0;
     let totalIncome = 0;
@@ -190,12 +193,19 @@ export function DashboardView({
           fEvals.length > 0
             ? (fEvals.filter((a) => a.ever_funded === 1).length / fEvals.length) * 100
             : 0;
+        const fLiveWithPayout = fLive.filter((a) => payoutAccountIds.has(a.id)).length;
+        const fAccountsWithPayout = fAccounts.filter((a) => payoutAccountIds.has(a.id)).length;
+        const fLivePayoutRatio = fLive.length > 0 ? (fLiveWithPayout / fLive.length) * 100 : 0;
+        const fTotalPayoutRatio =
+          fAccounts.length > 0 ? (fAccountsWithPayout / fAccounts.length) * 100 : 0;
 
         return {
           firm,
           evalCount: fEvals.length,
           liveCount: fLive.length,
           fundingRatio: fFundingRatio,
+          livePayoutRatio: fLivePayoutRatio,
+          totalPayoutRatio: fTotalPayoutRatio,
           expenses: fExpenses,
           income: fIncome,
           net: fNet,
@@ -212,6 +222,7 @@ export function DashboardView({
       activeLive,
       fundingRatio,
       payoutRatio,
+      totalPayoutRatio,
       totalExpenses,
       totalIncome,
       netProfit,
@@ -406,9 +417,14 @@ export function DashboardView({
             <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-violet-500/15 text-violet-400">
               <Percent className="h-5 w-5" />
             </div>
-            <span className="text-xs font-medium text-emerald-400">
-              ↑ Retiros: {formatPercent(stats.payoutRatio, hideValues)}
-            </span>
+            <div className="flex flex-col items-end gap-0.5 text-right">
+              <span className="text-xs font-medium text-emerald-400">
+                ↑ Retiros Live: {formatPercent(stats.payoutRatio, hideValues)}
+              </span>
+              <span className="text-[11px] font-medium text-slate-400">
+                Sobre total: {formatPercent(stats.totalPayoutRatio, hideValues)}
+              </span>
+            </div>
           </div>
           <p className="mt-4 text-xs font-medium text-slate-400">Funding Ratio</p>
           <p className="mt-1 text-2xl font-bold text-white">
@@ -547,6 +563,7 @@ export function DashboardView({
                   <th className="px-3 py-3 text-right">Evaluaciones</th>
                   <th className="px-3 py-3 text-right">Live</th>
                   <th className="px-3 py-3 text-right">Funding Ratio</th>
+                  <th className="px-3 py-3 text-right">Retiros (Live / Total)</th>
                   <th className="px-3 py-3 text-right">Gastos</th>
                   <th className="px-3 py-3 text-right">Ganancias</th>
                   <th className="px-3 py-3 text-right">Beneficio Neto</th>
@@ -569,6 +586,13 @@ export function DashboardView({
                     <td className="px-3 py-3 text-right text-slate-300">{row.liveCount}</td>
                     <td className="px-3 py-3 text-right text-slate-300">
                       {formatPercent(row.fundingRatio, hideValues)}
+                    </td>
+                    <td className="px-3 py-3 text-right text-slate-300">
+                      <span>{formatPercent(row.livePayoutRatio, hideValues)}</span>
+                      <span className="text-slate-500"> / </span>
+                      <span className="text-slate-400">
+                        {formatPercent(row.totalPayoutRatio, hideValues)}
+                      </span>
                     </td>
                     <td className="px-3 py-3 text-right font-medium text-red-400">
                       {formatUsd(row.expenses, hideValues)}
