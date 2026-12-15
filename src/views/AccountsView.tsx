@@ -32,6 +32,28 @@ interface AccountsViewProps {
   onEditTransaction: (tx: Transaction) => void;
 }
 
+function parseConsistencyInput(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const n = Math.round(Number(trimmed));
+  return Number.isFinite(n) && n >= 1 && n <= 100 ? n : null;
+}
+
+function syncConsistencyInName(name: string, rawPct: string): string {
+  const withoutPct = name
+    .replace(/\s*·\s*\d{1,3}%(?=\s|$|·)/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const suffixMatch = withoutPct.match(/^(.*?)\s*(?:·\s*(#[A-Za-z0-9]+))$/);
+  const base = (suffixMatch ? suffixMatch[1] : withoutPct).trim();
+  const suffix = suffixMatch ? ` · ${suffixMatch[2]}` : "";
+  const pct = parseConsistencyInput(rawPct);
+  if (pct !== null) {
+    return `${base} · ${pct}%${suffix}`.trim();
+  }
+  return `${base}${suffix}`.trim();
+}
+
 export function AccountsView({
   firms,
   accounts,
@@ -55,6 +77,7 @@ export function AccountsView({
   const [newCost, setNewCost] = useState("");
   const [newOpenedAt, setNewOpenedAt] = useState(todayIso());
   const [newExternalId, setNewExternalId] = useState("");
+  const [newConsistency, setNewConsistency] = useState("");
   const [newNotes, setNewNotes] = useState("");
   const [savingCreate, setSavingCreate] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
@@ -80,6 +103,7 @@ export function AccountsView({
   const [editStatus, setEditStatus] = useState<AccountStatus>("active");
   const [editOpenedAt, setEditOpenedAt] = useState("");
   const [editExternalId, setEditExternalId] = useState("");
+  const [editConsistency, setEditConsistency] = useState("");
   const [editNotes, setEditNotes] = useState("");
   const [savingEdit, setSavingEdit] = useState(false);
 
@@ -111,14 +135,23 @@ export function AccountsView({
     });
   }, [accounts, firmFilter, firmMap, phaseFilter, searchQuery, statusFilter]);
 
+  function defaultConsistencyForFirm(firmIdStr: string): string {
+    const slug = firmMap.get(Number(firmIdStr))?.slug;
+    if (slug === "lucid-trading") return "40";
+    if (slug === "earn2trade") return "30";
+    return "";
+  }
+
   function openCreateModal() {
-    setNewFirmId(firms[0] ? String(firms[0].id) : "");
+    const firstFirmId = firms[0] ? String(firms[0].id) : "";
+    setNewFirmId(firstFirmId);
     setNewName("");
     setNewSize("25000");
     setNewPhase("evaluation");
     setNewCost("");
     setNewOpenedAt(todayIso());
     setNewExternalId("");
+    setNewConsistency(defaultConsistencyForFirm(firstFirmId));
     setNewNotes("");
     setCreateError(null);
     setCreateOpen(true);
@@ -133,13 +166,18 @@ export function AccountsView({
       return;
     }
 
+    const parsedPct = parseConsistencyInput(newConsistency);
+    const finalName =
+      parsedPct !== null ? syncConsistencyInName(newName.trim(), String(parsedPct)) : newName.trim();
+
     setSavingCreate(true);
     try {
       await api.createAccount({
         firm_id: firmIdNum,
-        name: newName.trim(),
+        name: finalName,
         account_size: Number(newSize) || 0,
         external_id: newExternalId.trim(),
+        consistency_pct: parsedPct,
         phase: newPhase,
         opened_at: newOpenedAt,
         notes: newNotes.trim(),
@@ -204,6 +242,11 @@ export function AccountsView({
     setEditStatus(account.status);
     setEditOpenedAt(account.opened_at);
     setEditExternalId(account.external_id);
+    setEditConsistency(
+      account.consistency_pct !== null && account.consistency_pct !== undefined
+        ? String(account.consistency_pct)
+        : "",
+    );
     setEditNotes(account.notes);
   }
 
@@ -212,11 +255,13 @@ export function AccountsView({
     if (!editAccount) return;
     setSavingEdit(true);
     try {
+      const parsedPct = parseConsistencyInput(editConsistency);
       await api.updateAccount(editAccount.id, {
         firm_id: Number(editFirmId),
         name: editName.trim(),
         account_size: Number(editSize) || 0,
         external_id: editExternalId.trim(),
+        consistency_pct: parsedPct,
         phase: editPhase,
         status: editStatus,
         opened_at: editOpenedAt,
@@ -495,7 +540,11 @@ export function AccountsView({
               <label className="mb-1.5 block text-xs font-medium text-slate-300">Empresa</label>
               <select
                 value={newFirmId}
-                onChange={(e) => setNewFirmId(e.target.value)}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setNewFirmId(nextId);
+                  setNewConsistency(defaultConsistencyForFirm(nextId));
+                }}
                 required
                 className="w-full rounded-xl border border-[#232d45] bg-[#0f1524] px-3 py-2.5 text-sm text-white outline-none focus:border-violet-500"
               >
@@ -574,17 +623,35 @@ export function AccountsView({
             </div>
           </div>
 
-          <div>
-            <label className="mb-1.5 block text-xs font-medium text-slate-300">
-              ID de cuenta (opcional)
-            </label>
-            <input
-              type="text"
-              value={newExternalId}
-              onChange={(e) => setNewExternalId(e.target.value)}
-              placeholder="Ej. LFE02571398580060"
-              className="w-full rounded-xl border border-[#232d45] bg-[#0f1524] px-3 py-2.5 text-sm text-white outline-none focus:border-violet-500"
-            />
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-slate-300">
+                ID de cuenta (opcional)
+              </label>
+              <input
+                type="text"
+                value={newExternalId}
+                onChange={(e) => setNewExternalId(e.target.value)}
+                placeholder="Ej. LFE02571398580060"
+                className="w-full rounded-xl border border-[#232d45] bg-[#0f1524] px-3 py-2.5 text-sm text-white outline-none focus:border-violet-500"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-slate-300">
+                Consistencia (%)
+              </label>
+              <input
+                type="number"
+                min="1"
+                max="100"
+                step="1"
+                value={newConsistency}
+                onChange={(e) => setNewConsistency(e.target.value)}
+                placeholder="Ej. 40"
+                className="w-full rounded-xl border border-[#232d45] bg-[#0f1524] px-3 py-2.5 text-sm text-white outline-none focus:border-violet-500"
+              />
+            </div>
           </div>
 
           <div>
@@ -796,7 +863,7 @@ export function AccountsView({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                 <div>
                   <label className="mb-1.5 block text-xs font-medium text-slate-300">Tamaño (USD)</label>
                   <input
@@ -804,6 +871,23 @@ export function AccountsView({
                     min="0"
                     value={editSize}
                     onChange={(e) => setEditSize(e.target.value)}
+                    className="w-full rounded-xl border border-[#232d45] bg-[#0f1524] px-3 py-2 text-sm text-white outline-none focus:border-violet-500"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1.5 block text-xs font-medium text-slate-300">Consistencia (%)</label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="100"
+                    step="1"
+                    value={editConsistency}
+                    onChange={(e) => {
+                      const nextVal = e.target.value;
+                      setEditConsistency(nextVal);
+                      setEditName((prev) => syncConsistencyInName(prev, nextVal));
+                    }}
+                    placeholder="Ej. 40"
                     className="w-full rounded-xl border border-[#232d45] bg-[#0f1524] px-3 py-2 text-sm text-white outline-none focus:border-violet-500"
                   />
                 </div>

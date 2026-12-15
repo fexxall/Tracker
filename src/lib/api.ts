@@ -53,6 +53,7 @@ export const api = {
     name: string;
     account_size: number;
     external_id: string;
+    consistency_pct?: number | null;
     phase: AccountPhase;
     opened_at: string;
     notes: string;
@@ -69,6 +70,7 @@ export const api = {
       name: string;
       account_size: number;
       external_id: string;
+      consistency_pct?: number | null;
       phase: AccountPhase;
       status: AccountStatus;
       opened_at: string;

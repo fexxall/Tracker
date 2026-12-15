@@ -9,10 +9,12 @@ import {
 } from "./crypto";
 import { ensureSchemaReady } from "./schema";
 import {
+  applyConsistencyToName,
   isValidIsoDate,
   processIncomingEmail,
   todayIso,
   toNonNegativeNumber,
+  toOptionalConsistency,
   VALID_TX_TYPES,
   type IncomingEmailPayload,
   type TransactionType,
@@ -379,7 +381,7 @@ app.get("/api/bootstrap", async (c) => {
   const [firmsRes, accountsRes, txRes, webhookToken, gmailStatsRow] = await Promise.all([
     c.env.DB.prepare("SELECT id, name, slug, color, rules_notes, created_at FROM firms ORDER BY id ASC").all(),
     c.env.DB.prepare(
-      `SELECT id, firm_id, name, account_size, external_id, phase, status,
+      `SELECT id, firm_id, name, account_size, external_id, consistency_pct, phase, status,
               started_as_eval, ever_funded, opened_at, funded_at, closed_at, notes, created_at
        FROM accounts
        ORDER BY opened_at DESC, id DESC`,
@@ -502,6 +504,7 @@ app.post("/api/accounts", async (c) => {
       name?: string;
       account_size?: number;
       external_id?: string;
+      consistency_pct?: number | null;
       phase?: "evaluation" | "live";
       opened_at?: string;
       notes?: string;
@@ -511,7 +514,9 @@ app.post("/api/accounts", async (c) => {
     .catch(() => null);
 
   const firmId = Number(body?.firm_id);
-  const name = (body?.name ?? "").trim();
+  const consistencyPct = toOptionalConsistency(body?.consistency_pct);
+  const rawName = (body?.name ?? "").trim();
+  const name = consistencyPct !== null ? applyConsistencyToName(rawName, consistencyPct) : rawName;
   const phase = body?.phase === "live" ? "live" : "evaluation";
   const accountSize = toNonNegativeNumber(body?.account_size ?? 0) ?? 0;
   const initialCost = toNonNegativeNumber(body?.initial_cost ?? 0) ?? 0;
@@ -529,11 +534,11 @@ app.post("/api/accounts", async (c) => {
 
   const account = await c.env.DB.prepare(
     `INSERT INTO accounts
-      (firm_id, name, account_size, external_id, phase, status, started_as_eval, ever_funded, opened_at, funded_at, notes)
-     VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)
+      (firm_id, name, account_size, external_id, consistency_pct, phase, status, started_as_eval, ever_funded, opened_at, funded_at, notes)
+     VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)
      RETURNING *`,
   )
-    .bind(firmId, name, accountSize, externalId, phase, startedAsEval, everFunded, openedAt, fundedAt, notes)
+    .bind(firmId, name, accountSize, externalId, consistencyPct, phase, startedAsEval, everFunded, openedAt, fundedAt, notes)
     .first<{ id: number }>();
 
   if (!account) {
@@ -567,7 +572,12 @@ app.put("/api/accounts/:id", async (c) => {
 
   const existing = await c.env.DB.prepare("SELECT * FROM accounts WHERE id = ?")
     .bind(id)
-    .first<{ ever_funded: number; funded_at: string | null; closed_at: string | null }>();
+    .first<{
+      ever_funded: number;
+      funded_at: string | null;
+      closed_at: string | null;
+      consistency_pct: number | null;
+    }>();
   if (!existing) return c.json({ error: "Cuenta no encontrada." }, 404);
 
   const body = await c.req
@@ -576,6 +586,7 @@ app.put("/api/accounts/:id", async (c) => {
       name?: string;
       account_size?: number;
       external_id?: string;
+      consistency_pct?: number | null;
       phase?: "evaluation" | "live";
       status?: "active" | "suspended";
       opened_at?: string;
@@ -590,6 +601,10 @@ app.put("/api/accounts/:id", async (c) => {
     return c.json({ error: "Empresa y nombre son obligatorios." }, 400);
   }
 
+  const hasConsistencyField = body !== null && Object.prototype.hasOwnProperty.call(body, "consistency_pct");
+  const consistencyPct = hasConsistencyField
+    ? toOptionalConsistency(body?.consistency_pct)
+    : existing.consistency_pct ?? null;
   const phase = body?.phase === "live" ? "live" : "evaluation";
   const status = body?.status === "suspended" ? "suspended" : "active";
   const accountSize = toNonNegativeNumber(body?.account_size ?? 0) ?? 0;
@@ -604,7 +619,7 @@ app.put("/api/accounts/:id", async (c) => {
 
   const updated = await c.env.DB.prepare(
     `UPDATE accounts
-     SET firm_id = ?, name = ?, account_size = ?, external_id = ?, phase = ?, status = ?,
+     SET firm_id = ?, name = ?, account_size = ?, external_id = ?, consistency_pct = ?, phase = ?, status = ?,
          ever_funded = ?, opened_at = ?, funded_at = ?, closed_at = ?, notes = ?
      WHERE id = ?
      RETURNING *`,
@@ -614,6 +629,7 @@ app.put("/api/accounts/:id", async (c) => {
       name,
       accountSize,
       (body?.external_id ?? "").trim(),
+      consistencyPct,
       phase,
       status,
       everFunded,
@@ -644,10 +660,17 @@ app.post("/api/accounts/:id/reset", async (c) => {
   if (!id) return c.json({ error: "ID inválido." }, 400);
 
   const account = await c.env.DB.prepare(
-    "SELECT id, firm_id, name, account_size, notes FROM accounts WHERE id = ?",
+    "SELECT id, firm_id, name, account_size, consistency_pct, notes FROM accounts WHERE id = ?",
   )
     .bind(id)
-    .first<{ id: number; firm_id: number; name: string; account_size: number; notes: string }>();
+    .first<{
+      id: number;
+      firm_id: number;
+      name: string;
+      account_size: number;
+      consistency_pct: number | null;
+      notes: string;
+    }>();
   if (!account) return c.json({ error: "Cuenta no encontrada." }, 404);
 
   const body = await c.req
@@ -658,7 +681,10 @@ app.post("/api/accounts/:id/reset", async (c) => {
   const txDate = isValidIsoDate(body?.tx_date) ? body.tx_date : todayIso();
   const description = (body?.description ?? "").trim() || `Reset de evaluación · ${account.name}`;
   const newExternalId = (body?.new_external_id ?? "").trim().toUpperCase();
-  const baseName = account.name.replace(/\s*·\s*#[A-Za-z0-9]{4}$/, "").trim();
+  const baseName = applyConsistencyToName(
+    account.name.replace(/\s*·\s*#[A-Za-z0-9]+$/, "").trim(),
+    account.consistency_pct ?? null,
+  );
   const newName = newExternalId ? `${baseName} · #${newExternalId.slice(-4)}` : `${baseName} (Reset)`;
   const prevNotes = account.notes ? `${account.notes} | Reseteada (${txDate})` : `Reseteada (${txDate})`;
 
@@ -670,11 +696,19 @@ app.post("/api/accounts/:id/reset", async (c) => {
 
   const newAccount = await c.env.DB.prepare(
     `INSERT INTO accounts
-      (firm_id, name, account_size, external_id, phase, status, started_as_eval, ever_funded, opened_at, notes)
-     VALUES (?, ?, ?, ?, 'evaluation', 'active', 1, 0, ?, ?)
+      (firm_id, name, account_size, external_id, consistency_pct, phase, status, started_as_eval, ever_funded, opened_at, notes)
+     VALUES (?, ?, ?, ?, ?, 'evaluation', 'active', 1, 0, ?, ?)
      RETURNING *`,
   )
-    .bind(account.firm_id, newName, account.account_size, newExternalId, txDate, `Reset de ${account.name}`)
+    .bind(
+      account.firm_id,
+      newName,
+      account.account_size,
+      newExternalId,
+      account.consistency_pct ?? null,
+      txDate,
+      `Reset de ${account.name}`,
+    )
     .first<{ id: number }>();
 
   let tx = null;

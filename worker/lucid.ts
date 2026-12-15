@@ -156,6 +156,41 @@ export function toNonNegativeNumber(raw: unknown): number | null {
   return Math.round(n * 100) / 100;
 }
 
+export function toOptionalConsistency(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === "") return null;
+  const n = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(n)) return null;
+  const rounded = Math.round(n);
+  return rounded >= 1 && rounded <= 100 ? rounded : null;
+}
+
+export function cleanLucidProductName(productName: string, accountSize = 0): string {
+  const cleaned = productName
+    .replace(/\b(?:TDV\/NT|NT_TDV|NT\/TDV|TDV_NT)\b/gi, "")
+    .replace(/\b(25|50|75|100|150|200|250|300)k\b/gi, "$1K")
+    .replace(/\s+/g, " ")
+    .replace(/[\s·-]+$/g, "")
+    .replace(/^[\s·-]+/g, "")
+    .trim();
+  if (cleaned) return cleaned;
+  const sizeLabel = formatSizeShort(accountSize);
+  return sizeLabel ? `Lucid ${sizeLabel}` : "Lucid";
+}
+
+export function applyConsistencyToName(name: string, consistencyPct: number | null): string {
+  const withoutPct = name
+    .replace(/\s*·\s*\d{1,3}%(?=\s|$|·)/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const suffixMatch = withoutPct.match(/^(.*?)\s*(?:·\s*(#[A-Za-z0-9]+))$/);
+  const base = (suffixMatch ? suffixMatch[1] : withoutPct).trim();
+  const suffix = suffixMatch ? ` · ${suffixMatch[2]}` : "";
+  if (consistencyPct !== null) {
+    return `${base} · ${consistencyPct}%${suffix}`.trim();
+  }
+  return `${base}${suffix}`.trim();
+}
+
 export function isLucidSender(from: string): boolean {
   return /@lucidtrading\.com\b/i.test(from);
 }
@@ -230,11 +265,15 @@ function extractLucidIds(text: string): string[] {
   return unique;
 }
 
-function buildAccountDisplayName(info: LucidAccountIdInfo, fallbackSize = 0): string {
+function buildAccountDisplayName(
+  info: LucidAccountIdInfo,
+  fallbackSize = 0,
+  consistencyPct: number | null = 40,
+): string {
   const effectiveSize = info.accountSize || fallbackSize;
   const sizeLabel = formatSizeShort(effectiveSize);
   const base = [info.planName, sizeLabel].filter(Boolean).join(" ");
-  return `${base} · #${info.suffix}`;
+  return applyConsistencyToName(`${base} · #${info.suffix}`, consistencyPct);
 }
 
 function appendNote(existing: string, addition: string): string {
@@ -627,7 +666,10 @@ async function processLucidEmailEvent(
         if (waitingAcc?.id) {
           targetAccountId = waitingAcc.id;
         } else {
-          const cleanName = productName.replace(/\s+/g, " ").trim() || `Lucid ${formatSizeShort(accountSize)}`;
+          const cleanName = applyConsistencyToName(
+            cleanLucidProductName(productName, accountSize),
+            40,
+          );
           const accNotesParts = [
             orderNumber ? `Pedido #${orderNumber}` : "",
             txType === "reset" ? "Reset" : "",
@@ -636,8 +678,8 @@ async function processLucidEmailEvent(
           const createdAcc = await db
             .prepare(
               `INSERT INTO accounts
-                (firm_id, name, account_size, external_id, phase, status, started_as_eval, ever_funded, opened_at, notes)
-               VALUES (?, ?, ?, '', 'evaluation', 'active', 1, 0, ?, ?)
+                (firm_id, name, account_size, external_id, consistency_pct, phase, status, started_as_eval, ever_funded, opened_at, notes)
+               VALUES (?, ?, ?, '', 40, 'evaluation', 'active', 1, 0, ?, ?)
                RETURNING id`,
             )
             .bind(lucidFirmId, cleanName, accountSize, orderDate, accNotesParts.join(" · "))
@@ -739,11 +781,11 @@ async function processLucidEmailEvent(
         const created = await db
           .prepare(
             `INSERT INTO accounts
-              (firm_id, name, account_size, external_id, phase, status, started_as_eval, ever_funded, opened_at, notes)
-             VALUES (?, ?, ?, ?, 'evaluation', 'active', 1, 0, ?, '')
+              (firm_id, name, account_size, external_id, consistency_pct, phase, status, started_as_eval, ever_funded, opened_at, notes)
+             VALUES (?, ?, ?, ?, 40, 'evaluation', 'active', 1, 0, ?, '')
              RETURNING id`,
           )
-          .bind(lucidFirmId, buildAccountDisplayName(info), info.accountSize, info.externalId, parsed.txDate)
+          .bind(lucidFirmId, buildAccountDisplayName(info, 0, 40), info.accountSize, info.externalId, parsed.txDate)
           .first<{ id: number }>();
         if (eventAccountId === null) eventAccountId = created?.id ?? null;
       }
@@ -794,7 +836,7 @@ async function processLucidEmailEvent(
 
       if (evalCandidate?.id) {
         const effectiveSize = evalCandidate.account_size || info.accountSize;
-        const baseName = evalCandidate.name.replace(/\s*·\s*#\d{4}$/, "").trim();
+        const baseName = evalCandidate.name.replace(/\s*·\s*#[A-Za-z0-9]+$/, "").trim();
         const newName = `${baseName} · #${info.suffix}`;
         const prevEvalNote = evalCandidate.external_id
           ? `Eval ID: ${evalCandidate.external_id}`
@@ -821,13 +863,13 @@ async function processLucidEmailEvent(
         const created = await db
           .prepare(
             `INSERT INTO accounts
-              (firm_id, name, account_size, external_id, phase, status, started_as_eval, ever_funded, opened_at, funded_at, notes)
-             VALUES (?, ?, ?, ?, 'live', 'active', 1, 1, ?, ?, 'Activada desde email')
+              (firm_id, name, account_size, external_id, consistency_pct, phase, status, started_as_eval, ever_funded, opened_at, funded_at, notes)
+             VALUES (?, ?, ?, ?, 40, 'live', 'active', 1, 1, ?, ?, 'Activada desde email')
              RETURNING id`,
           )
           .bind(
             lucidFirmId,
-            buildAccountDisplayName(info),
+            buildAccountDisplayName(info, 0, 40),
             info.accountSize,
             info.externalId,
             parsed.txDate,
@@ -861,13 +903,13 @@ async function processLucidEmailEvent(
         const created = await db
           .prepare(
             `INSERT INTO accounts
-              (firm_id, name, account_size, external_id, phase, status, started_as_eval, ever_funded, opened_at, funded_at, closed_at, notes)
-             VALUES (?, ?, ?, ?, ?, 'suspended', 1, ?, ?, ?, ?, ?)
+              (firm_id, name, account_size, external_id, consistency_pct, phase, status, started_as_eval, ever_funded, opened_at, funded_at, closed_at, notes)
+             VALUES (?, ?, ?, ?, 40, ?, 'suspended', 1, ?, ?, ?, ?, ?)
              RETURNING id`,
           )
           .bind(
             lucidFirmId,
-            buildAccountDisplayName(info),
+            buildAccountDisplayName(info, 0, 40),
             info.accountSize,
             info.externalId,
             info.phase,
@@ -895,13 +937,13 @@ async function processLucidEmailEvent(
         acc = await db
           .prepare(
             `INSERT INTO accounts
-              (firm_id, name, account_size, external_id, phase, status, started_as_eval, ever_funded, opened_at, funded_at, notes)
-             VALUES (?, ?, ?, ?, 'live', 'active', 1, 1, ?, ?, 'Creada por Payout Approved')
+              (firm_id, name, account_size, external_id, consistency_pct, phase, status, started_as_eval, ever_funded, opened_at, funded_at, notes)
+             VALUES (?, ?, ?, ?, 40, 'live', 'active', 1, 1, ?, ?, 'Creada por Payout Approved')
              RETURNING id`,
           )
           .bind(
             lucidFirmId,
-            buildAccountDisplayName(info),
+            buildAccountDisplayName(info, 0, 40),
             info.accountSize,
             info.externalId,
             parsed.approvalDate,
@@ -1368,7 +1410,10 @@ async function processEarn2TradeEmailEvent(
     const amount = parseUsdAmount(chargeMatch?.[1]);
     const receiptId = body.match(/charge\s+is:\s*([a-z0-9-]+)/i)?.[1]?.trim() ?? "";
 
-    const accName = amount === 0 ? "Earn2Trade TCP (Gratis)" : "Earn2Trade Evaluación";
+    const accName = applyConsistencyToName(
+      amount === 0 ? "Earn2Trade TCP (Gratis)" : "Earn2Trade Evaluación",
+      30,
+    );
     const accNotes =
       amount === 0
         ? "Evaluación gratuita ($0.00)"
@@ -1378,8 +1423,8 @@ async function processEarn2TradeEmailEvent(
     const createdAcc = await db
       .prepare(
         `INSERT INTO accounts
-          (firm_id, name, account_size, external_id, phase, status, started_as_eval, ever_funded, opened_at, notes)
-         VALUES (?, ?, 0, '', 'evaluation', 'active', 1, 0, ?, ?)
+          (firm_id, name, account_size, external_id, consistency_pct, phase, status, started_as_eval, ever_funded, opened_at, notes)
+         VALUES (?, ?, 0, '', 30, 'evaluation', 'active', 1, 0, ?, ?)
          RETURNING id`,
       )
       .bind(e2tFirmId, accName, eventDate, accNotes)
@@ -1431,14 +1476,15 @@ async function processEarn2TradeEmailEvent(
     }
 
     const resetNotes = amount === 0 ? "Reset gratuito ($0.00)" : "Reset Earn2Trade";
+    const resetAccName = applyConsistencyToName("Earn2Trade Evaluación (Reset)", 30);
     const createdAcc = await db
       .prepare(
         `INSERT INTO accounts
-          (firm_id, name, account_size, external_id, phase, status, started_as_eval, ever_funded, opened_at, notes)
-         VALUES (?, 'Earn2Trade Evaluación (Reset)', 0, '', 'evaluation', 'active', 1, 0, ?, ?)
+          (firm_id, name, account_size, external_id, consistency_pct, phase, status, started_as_eval, ever_funded, opened_at, notes)
+         VALUES (?, ?, 0, '', 30, 'evaluation', 'active', 1, 0, ?, ?)
          RETURNING id`,
       )
-      .bind(e2tFirmId, eventDate, resetNotes)
+      .bind(e2tFirmId, resetAccName, eventDate, resetNotes)
       .first<{ id: number }>();
     eventAccountId = createdAcc?.id ?? null;
 

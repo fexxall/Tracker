@@ -6,6 +6,11 @@ export async function ensureSchemaReady(db: D1Database): Promise<void> {
     .first<{ cnt: number }>();
 
   if ((tablesCheck?.cnt ?? 0) === 2) {
+    const cols = await db.prepare("PRAGMA table_info(accounts)").all<{ name: string }>();
+    const hasConsistency = (cols.results ?? []).some((c) => c.name === "consistency_pct");
+    if (!hasConsistency) {
+      await db.prepare("ALTER TABLE accounts ADD COLUMN consistency_pct INTEGER").run();
+    }
     return;
   }
 
@@ -43,6 +48,7 @@ export async function ensureSchemaReady(db: D1Database): Promise<void> {
         name TEXT NOT NULL,
         account_size REAL NOT NULL DEFAULT 0,
         external_id TEXT NOT NULL DEFAULT '',
+        consistency_pct INTEGER,
         phase TEXT NOT NULL CHECK (phase IN ('evaluation', 'live')) DEFAULT 'evaluation',
         status TEXT NOT NULL CHECK (status IN ('active', 'suspended')) DEFAULT 'active',
         started_as_eval INTEGER NOT NULL DEFAULT 1,

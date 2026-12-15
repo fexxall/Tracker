@@ -18,6 +18,7 @@ export interface Account {
   name: string;
   account_size: number;
   external_id: string;
+  consistency_pct: number | null;
   phase: AccountPhase;
   status: AccountStatus;
   started_as_eval: number;
