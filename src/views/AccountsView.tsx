@@ -2,13 +2,13 @@ import { useMemo, useState, type FormEvent } from "react";
 import {
   CheckCircle2,
   DollarSign,
-  PauseCircle,
   Pencil,
   PlayCircle,
   Plus,
   RotateCcw,
   Search,
   Trash2,
+  XCircle,
 } from "lucide-react";
 import { Modal } from "../components/Modal";
 import { api } from "../lib/api";
@@ -499,10 +499,14 @@ export function AccountsView({
                             type="button"
                             title={acc.status === "active" ? "Suspender cuenta" : "Reactivar cuenta"}
                             onClick={() => handleToggleStatus(acc)}
-                            className="rounded-lg p-1.5 text-slate-400 hover:bg-[#1e273e] hover:text-white"
+                            className={`rounded-lg p-1.5 hover:bg-[#1e273e] ${
+                              acc.status === "active"
+                                ? "text-slate-400 hover:text-red-400"
+                                : "text-slate-400 hover:text-emerald-400"
+                            }`}
                           >
                             {acc.status === "active" ? (
-                              <PauseCircle className="h-4 w-4" />
+                              <XCircle className="h-4 w-4" />
                             ) : (
                               <PlayCircle className="h-4 w-4" />
                             )}

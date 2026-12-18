@@ -615,26 +615,6 @@ async function processLucidEmailEvent(
     ].filter(Boolean);
 
     if (txType === "evaluation" || txType === "reset") {
-      if (txType === "reset") {
-        const prevActive = await findSingleActiveAccount(db, lucidFirmId, "evaluation", accountSize);
-        if (prevActive?.id) {
-          const existingPrev = await db
-            .prepare("SELECT notes FROM accounts WHERE id = ?")
-            .bind(prevActive.id)
-            .first<{ notes: string }>();
-          await db
-            .prepare(
-              `UPDATE accounts
-               SET status = 'suspended',
-                   closed_at = COALESCE(closed_at, ?),
-                   notes = ?
-               WHERE id = ?`,
-            )
-            .bind(orderDate, appendNote(existingPrev?.notes ?? "", `Reseteada (${orderDate})`), prevActive.id)
-            .run();
-        }
-      }
-
       const unitAmounts = splitAmountCents(totalAmount, quantity);
       for (let i = 0; i < unitAmounts.length; i += 1) {
         const unitAmount = unitAmounts[i];
@@ -1225,26 +1205,6 @@ async function processTradeifyEmailEvent(
     const txType: TransactionType = /\breset\b/i.test(productName) ? "reset" : "evaluation";
     const accountSize = parseSizeFromText(productName);
 
-    if (txType === "reset") {
-      const prevActive = await findSingleActiveAccount(db, tradeifyFirmId, "evaluation", accountSize);
-      if (prevActive?.id) {
-        const existingPrev = await db
-          .prepare("SELECT notes FROM accounts WHERE id = ?")
-          .bind(prevActive.id)
-          .first<{ notes: string }>();
-        await db
-          .prepare(
-            `UPDATE accounts
-             SET status = 'suspended',
-                 closed_at = COALESCE(closed_at, ?),
-                 notes = ?
-             WHERE id = ?`,
-          )
-          .bind(eventDate, appendNote(existingPrev?.notes ?? "", `Reseteada (${eventDate})`), prevActive.id)
-          .run();
-      }
-    }
-
     const accNotesParts = [
       orderNumber ? `Pedido #${orderNumber}` : "",
       txType === "reset" ? "Reset" : "",
@@ -1457,23 +1417,6 @@ async function processEarn2TradeEmailEvent(
     eventType = "earn2trade_reset";
     action = eventType;
     const amount = parseUsdAmount(chargeMatch?.[1]);
-    const prevActive = await findSingleActiveAccount(db, e2tFirmId, "evaluation", 0);
-    if (prevActive?.id) {
-      const existingPrev = await db
-        .prepare("SELECT notes FROM accounts WHERE id = ?")
-        .bind(prevActive.id)
-        .first<{ notes: string }>();
-      await db
-        .prepare(
-          `UPDATE accounts
-           SET status = 'suspended',
-               closed_at = COALESCE(closed_at, ?),
-               notes = ?
-           WHERE id = ?`,
-        )
-        .bind(eventDate, appendNote(existingPrev?.notes ?? "", `Reseteada (${eventDate})`), prevActive.id)
-        .run();
-    }
 
     const resetNotes = amount === 0 ? "Reset gratuito ($0.00)" : "Reset Earn2Trade";
     const resetAccName = applyConsistencyToName("Earn2Trade Evaluación (Reset)", 30);
